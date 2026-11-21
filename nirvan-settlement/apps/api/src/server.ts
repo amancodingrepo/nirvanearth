@@ -405,6 +405,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
           webkulSellerId: sellerId,
           externalKey: sellerId,
           tradeLicenceRef: body.tradeLicenceRef?.trim() || null,
+          deliveryModeOverride: cleanDeliveryModeOverride(body.deliveryModeOverride),
           active: body.active !== false,
         },
       });
@@ -437,6 +438,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
           bankLast4: body.bankLast4 === undefined && body.iban === undefined ? undefined : cleanBankLast4(body),
           email: body.email === undefined ? undefined : body.email?.trim() || null,
           active: body.active,
+          deliveryModeOverride: body.deliveryModeOverride === undefined ? undefined : cleanDeliveryModeOverride(body.deliveryModeOverride),
           tradeLicenceRef: body.tradeLicenceRef === undefined ? undefined : body.tradeLicenceRef?.trim() || null,
           webkulSellerId: sellerId || undefined,
           externalKey: sellerId || undefined,
@@ -621,6 +623,7 @@ interface VendorBody {
   vatRegistered?: boolean;
   vatRate?: number | null;
   defaultDeliveryAllowance?: number | null;
+  deliveryModeOverride?: string | null;
   commissionRate?: number | null;
   stripeAccountId?: string | null;
   externalKey?: string;
@@ -640,6 +643,7 @@ function presentVendor(vendor: {
   vatRegistered: boolean;
   vatRate: unknown;
   defaultDeliveryAllowance: unknown;
+  deliveryModeOverride?: string | null;
   commissionRate?: unknown;
   tradeLicenceRef: string | null;
   webkulSellerId: string | null;
@@ -658,6 +662,7 @@ function presentVendor(vendor: {
     vatRegistered: vendor.vatRegistered,
     vatRate: vendor.vatRate != null ? Number(vendor.vatRate) : null,
     defaultDeliveryAllowance: vendor.defaultDeliveryAllowance != null ? Number(vendor.defaultDeliveryAllowance) : null,
+    deliveryModeOverride: vendor.deliveryModeOverride ?? null,
     commissionRate: vendor.commissionRate != null ? Number(vendor.commissionRate) : null,
     tradeLicenceRef: vendor.tradeLicenceRef,
     webkulSellerId: vendor.webkulSellerId,
@@ -669,6 +674,15 @@ function presentVendor(vendor: {
     active: vendor.active,
     invoices: vendor.invoices,
   };
+}
+
+function cleanDeliveryModeOverride(value: string | null | undefined): string | null {
+  if (value == null || value === "") return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "line_allowance" || normalized === "brand_shipping" || normalized === "none") {
+    return normalized;
+  }
+  return null;
 }
 
 function cleanPayoutMethod(value: string | undefined): "stripe_connect" | "manual_bank" {

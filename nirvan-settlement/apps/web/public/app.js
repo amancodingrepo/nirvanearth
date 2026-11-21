@@ -40,6 +40,8 @@ const STATUS_LABEL = {
   own: "Nirvan Hamper / Own",
   test: "Test",
   simulated: "Practice",
+  review: "Needs Review",
+  needs_review: "Needs Review",
 };
 
 const ACTION_LABEL = {
@@ -144,6 +146,7 @@ function holdReason(reason) {
   const labels = {
     platform_own: "This is a Nirvan Earth product. It is listed under Own sales and is not paid to a vendor.",
     no_vendor: "No vendor is attached to this product.",
+    needs_review: "This line needs review before payment (unmatched seller ID or ambiguous multi-brand shipping).",
     cancelled: "The order was cancelled.",
     refunded: "The order was refunded.",
     unpaid: "The order is not paid.",
@@ -1256,12 +1259,14 @@ function payRows(lines, payoutsEnabled) {
   const lineRows = lines.map((line) => {
     const base = Number(line.commissionBaseSum || 0);
     const comm = Number(line.commissionSum || 0);
-    const deliv = Number(line.shippingSum || 0);
+    const deliv = Number(line.deliveryAllocated != null ? line.deliveryAllocated : (line.shippingSum || 0));
     const net = Number(line.vendorNetSum || 0);
     const rawVat = Number(line.vendorVatSum || 0);
     const impliedVat = round2(net - (base - comm + deliv));
     const vat = rawVat > 0 ? rawVat : (impliedVat > 0 && line.vatRegistered ? impliedVat : 0);
-    return { ...line, base, comm, deliv, net, vat };
+    const deliverySource = line.deliverySource || "none";
+    const needsReview = Boolean(line.needsReview);
+    return { ...line, base, comm, deliv, net, vat, deliverySource, needsReview };
   });
   const totOrders = lineRows.reduce((s, l) => s + l.orderLineCount, 0);
   const totBase = lineRows.reduce((s, l) => s + l.base, 0);
@@ -1301,10 +1306,13 @@ function payRows(lines, payoutsEnabled) {
               <td class="num"><strong>${line.orderLineCount}</strong></td>
               <td class="num">${aed(line.base)}</td>
               <td class="num" style="color:var(--critical)">- ${aed(line.comm)}</td>
-              <td class="num" style="color:var(--info)">+ ${aed(line.deliv)}</td>
+              <td class="num" style="color:var(--info)">
+                + ${aed(line.deliv)}
+                ${line.deliverySource && line.deliverySource !== "none" ? `<div class="muted" style="font-size:10px;">${esc(line.deliverySource)}</div>` : ""}
+              </td>
               <td class="num" style="color:var(--info)">+ ${aed(line.vat)}</td>
               <td class="num" style="font-weight:700;color:var(--success);font-size:14px;">= ${aed(line.net)}</td>
-              <td>${badge(line.status)}</td>
+              <td>${badge(line.status)}${line.needsReview ? ` <span class="badge warning" style="margin-left:4px;">Needs Review</span>` : ""}</td>
               <td class="wrap">
                 ${line.invoiceNumber ? `<div><a href="/api/lines/${esc(line.id)}/invoice">Download payment advice</a></div>` : ""}
                 ${line.payoutMethod === "manual_bank" && line.status === "awaiting_manual_payment" ? `<div><button class="secondary" type="button" data-mark-paid="${esc(line.id)}">I have paid the bank</button></div>` : ""}
@@ -1467,11 +1475,14 @@ function orderPairs(lines) {
     const search = `${line.orderNumber || ""} ${line.shopifyOrderId} ${line.title} ${line.vendorName || ""}`.toLowerCase();
     const flags = orderFlags(line);
     const deliveryAllowance = Number(line.deliveryAllowance || 0);
+    const deliveryAllocated = line.deliveryAllocated != null ? Number(line.deliveryAllocated) : deliveryAllowance;
+    const deliverySource = line.deliverySource || (deliveryAllocated > 0 ? "allowance" : "none");
+    const needsReview = Boolean(line.needsReview);
     const commissionAmount = Number(line.commissionAmount || 0);
     const commissionBase = Number(line.commissionBase || 0);
     const vendorNet = Number(line.vendorNet || 0);
     const rawVat = Number(line.vendorVat || 0);
-    const impliedVat = round2(vendorNet - (commissionBase - commissionAmount + deliveryAllowance));
+    const impliedVat = round2(vendorNet - (commissionBase - commissionAmount + deliveryAllocated));
     const vendorVat = rawVat > 0 ? rawVat : (impliedVat > 0 && line.vatRegistered ? impliedVat : 0);
 
     return `
@@ -1481,7 +1492,7 @@ function orderPairs(lines) {
         <td class="wrap">${esc(line.title)} ${line.quantity > 1 ? `<span class="muted">× ${line.quantity}</span>` : ""}</td>
         <td>${line.isPlatformOwn ? "🎁 Nirvan Earth" : `<strong>${esc(line.vendorName || "—")}</strong>`}</td>
         <td class="num" style="font-weight:700;color:var(--success);font-size:14px;">${line.isPlatformOwn ? "—" : aed(line.vendorNet)}</td>
-        <td>${badge(line.status)}${line.isPlatformOwn ? ` ${badge("own")}` : ""}</td>
+        <td>${badge(line.status)}${needsReview ? ` <span class="badge warning" style="margin-left:4px;">Needs Review</span>` : ""}${line.isPlatformOwn ? ` ${badge("own")}` : ""}</td>
       </tr>
       <tr class="detail" data-detail="${esc(line.id)}" hidden>
         <td colspan="6">
@@ -1507,7 +1518,7 @@ function orderPairs(lines) {
                 <span style="color:var(--critical);font-weight:bold;">−</span>
                 <span class="pill-math minus">Nirvan Fee: ${aed(commissionAmount)}</span>
                 <span style="color:var(--info);font-weight:bold;">+</span>
-                <span class="pill-math plus">Delivery in Price: ${aed(deliveryAllowance)}</span>
+                <span class="pill-math plus">Delivery: ${aed(deliveryAllocated)}${deliverySource !== "none" ? ` (${deliverySource})` : ""}</span>
                 <span style="color:var(--info);font-weight:bold;">+</span>
                 <span class="pill-math plus">Vendor VAT: ${aed(vendorVat)}</span>
                 <span style="color:var(--success);font-weight:bold;">=</span>
@@ -1526,9 +1537,9 @@ function orderPairs(lines) {
                   <div class="muted" style="font-size:11px;">Platform & processing fee</div>
                 </div>
                 <div>
-                  <span class="muted" style="font-size:11.5px;text-transform:uppercase;color:var(--info);">3. Delivery in Price</span>
-                  <div style="font-size:16px;font-weight:700;color:var(--info);">+ ${aed(deliveryAllowance)}</div>
-                  <div class="muted" style="font-size:11px;">${deliveryAllowance > 0 ? "Paid to vendor for dispatch" : "No delivery in product price"}</div>
+                  <span class="muted" style="font-size:11.5px;text-transform:uppercase;color:var(--info);">3. Delivery Allocated</span>
+                  <div style="font-size:16px;font-weight:700;color:var(--info);">+ ${aed(deliveryAllocated)}</div>
+                  <div class="muted" style="font-size:11px;">${deliveryAllocated > 0 ? `Source: ${deliverySource}` : "No delivery allocated"}</div>
                 </div>
                 <div>
                   <span class="muted" style="font-size:11.5px;text-transform:uppercase;color:var(--info);">4. Vendor VAT (Taxes)</span>
@@ -1541,6 +1552,12 @@ function orderPairs(lines) {
                   <div class="muted" style="font-size:11px;color:var(--success);">Sent to vendor in settlement pack</div>
                 </div>
               </div>
+
+              ${needsReview ? `
+                <div class="receipt-note" style="border-left-color: var(--warning); background: #fffbeb; margin-top: 12px;">
+                  ⚠️ <strong>Needs Review:</strong> This line requires review before settlement (unmatched seller ID or ambiguous multi-brand shipping).
+                </div>
+              ` : ""}
 
               <div class="receipt-note">
                 💡 <strong>Order Timing & Status:</strong>
@@ -1785,6 +1802,7 @@ async function renderVendors(me) {
                   </td>
                   <td class="num">
                     ${vendor.defaultDeliveryAllowance != null ? `AED ${Number(vendor.defaultDeliveryAllowance).toFixed(2)}` : `<span class="muted">—</span>`}
+                    ${vendor.deliveryModeOverride ? `<div class="muted" style="font-size:11px;">Mode: ${esc(vendor.deliveryModeOverride)}</div>` : ""}
                   </td>
                   <td class="num">
                     ${vendor.commissionRate != null ? `<span class="badge info">${(vendor.commissionRate * 100).toFixed(0)}% (Custom)</span>` : `<span class="badge">20% (Default)</span>`}
@@ -1826,11 +1844,21 @@ async function renderVendors(me) {
         </section>
 
         <section class="drawer-section">
-          <h3>3. Delivery Allowance</h3>
+          <h3>3. Delivery Allowance & Shipping</h3>
           <div class="field">
             <label for="v-delivery">Default Delivery in Product Price (AED)</label>
             <input id="v-delivery" name="defaultDeliveryAllowance" type="number" min="0" step="0.01" placeholder="e.g. 20" />
             <p class="page-sub">If this vendor includes delivery in their product prices, enter the AED amount here. It will be excluded from the 20% commission and paid 100% to the vendor.</p>
+          </div>
+          <div class="field" style="margin-top:10px;">
+            <label for="v-delivery-mode">Delivery Mode Override</label>
+            <select id="v-delivery-mode" name="deliveryModeOverride">
+              <option value="">Default (Global Rules)</option>
+              <option value="line_allowance">Line Allowance Only</option>
+              <option value="brand_shipping">Brand Shipping Only</option>
+              <option value="none">None (No Delivery to Vendor)</option>
+            </select>
+            <p class="page-sub">Override how shipping/delivery is allocated to this vendor. Leave at Default to use global rules.</p>
           </div>
         </section>
 
@@ -1889,6 +1917,7 @@ async function renderVendors(me) {
     form.vatRegistered.checked = Boolean(vendor?.vatRegistered);
     form.vatRate.value = vendor?.vatRate != null ? (Number(vendor.vatRate) * 100).toFixed(2).replace(/\.00$/, "") : "";
     form.defaultDeliveryAllowance.value = vendor?.defaultDeliveryAllowance != null ? String(Number(vendor.defaultDeliveryAllowance)) : "";
+    form.deliveryModeOverride.value = vendor?.deliveryModeOverride || "";
     form.commissionRate.value = vendor?.commissionRate != null ? (Number(vendor.commissionRate) * 100).toFixed(2).replace(/\.00$/, "") : "";
     form.payoutMethod.value = vendor?.payoutMethod === "manual_bank" ? "manual_bank" : "stripe_connect";
     form.stripeAccountId.value = vendor?.stripeAccountId || "";
@@ -1924,6 +1953,7 @@ async function renderVendors(me) {
       vatRegistered: form.vatRegistered.checked,
       vatRate: form.vatRate.value.trim() !== "" ? Number(form.vatRate.value) / 100 : null,
       defaultDeliveryAllowance: form.defaultDeliveryAllowance.value.trim() !== "" ? Number(form.defaultDeliveryAllowance.value) : null,
+      deliveryModeOverride: form.deliveryModeOverride.value || null,
       commissionRate: form.commissionRate.value.trim() !== "" ? Number(form.commissionRate.value) / 100 : null,
       payoutMethod: manual ? "manual_bank" : "stripe_connect",
       stripeAccountId: manual ? undefined : form.stripeAccountId.value,

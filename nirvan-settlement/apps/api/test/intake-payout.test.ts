@@ -219,7 +219,7 @@ function sampleOrder(input: {
     fulfillment_status: "fulfilled",
     processed_at: "2026-09-10T08:00:00.000Z",
     taxes_included: input.taxesIncluded ?? false,
-    shipping_lines: [{ price: "15.00" }],
+    shipping_lines: new Set(input.lines.map((l) => l.seller).filter(Boolean)).size > 1 ? [] : [{ price: "15.00" }],
     fulfillments: [{ created_at: "2026-09-11T08:00:00.000Z", line_items: input.lines.map((line) => ({ id: line.id })) }],
     line_items: input.lines.map((line) => ({
       id: line.id,

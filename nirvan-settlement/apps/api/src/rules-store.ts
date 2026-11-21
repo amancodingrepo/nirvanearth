@@ -15,6 +15,9 @@ export interface RulePayload {
   effectiveFrom: string | null;
   rulesVersion: string;
   sellerPropertyNames: string[];
+  deliveryPropertyNames: string[];
+  deliverySourcePriority: "line_allowance_first" | "brand_shipping_first" | "none";
+  brandShippingSplit: "full_to_brand" | "by_line_value" | "by_qty";
 }
 
 export function payloadFromConfig(config: AppConfig): RulePayload {
@@ -29,6 +32,9 @@ export function payloadFromConfig(config: AppConfig): RulePayload {
     effectiveFrom: null,
     rulesVersion: RULES_VERSION,
     sellerPropertyNames: [...config.webkulPropertyNames],
+    deliveryPropertyNames: [...config.deliveryPropertyNames],
+    deliverySourcePriority: config.deliverySourcePriority,
+    brandShippingSplit: config.brandShippingSplit,
   };
 }
 
@@ -42,6 +48,19 @@ export function readPayload(value: unknown, fallback: RulePayload): RulePayload 
   if (!Number.isInteger(days) || days < 0 || days > 365) {
     throw new HttpError(400, "return_window_days must be a whole number from 0 to 365.");
   }
+  const priority =
+    raw.deliverySourcePriority === "brand_shipping_first" ||
+    raw.deliverySourcePriority === "none" ||
+    raw.deliverySourcePriority === "line_allowance_first"
+      ? raw.deliverySourcePriority
+      : (fallback.deliverySourcePriority ?? "line_allowance_first");
+  const split =
+    raw.brandShippingSplit === "full_to_brand" ||
+    raw.brandShippingSplit === "by_qty" ||
+    raw.brandShippingSplit === "by_line_value"
+      ? raw.brandShippingSplit
+      : (fallback.brandShippingSplit ?? "by_line_value");
+
   return {
     commissionRate: rate,
     returnWindowDays: days,
@@ -55,6 +74,12 @@ export function readPayload(value: unknown, fallback: RulePayload): RulePayload 
     sellerPropertyNames: stringList(raw.sellerPropertyNames, fallback.sellerPropertyNames).map((name) =>
       name.toLowerCase(),
     ),
+    deliveryPropertyNames: stringList(
+      raw.deliveryPropertyNames,
+      fallback.deliveryPropertyNames ?? [],
+    ).map((name) => name.toLowerCase()),
+    deliverySourcePriority: priority,
+    brandShippingSplit: split,
   };
 }
 

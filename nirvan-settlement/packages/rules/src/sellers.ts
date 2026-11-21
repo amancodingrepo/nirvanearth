@@ -64,6 +64,21 @@ export const SELLER_PROPERTY_NAMES = [
   "webkul_seller_id",
   "_seller",
   "_seller_id",
+  "brand_id",
+  "brand id",
+  "brand",
+  "wk_seller_id",
+  "wk_seller",
+] as const;
+
+export const SELLER_NAME_PROPERTY_NAMES = [
+  "seller_name",
+  "seller name",
+  "brand_name",
+  "brand name",
+  "vendor_name",
+  "vendor name",
+  "webkul_seller_name",
 ] as const;
 
 export function sellerPropertyNameSet(extra?: string[]): Set<string> {
@@ -84,27 +99,38 @@ export function parseSellerSignal(
   options?: { propertyNames?: string[] },
 ): SellerSignal {
   const allowed = sellerPropertyNameSet(options?.propertyNames);
+  const nameProps = new Set<string>(SELLER_NAME_PROPERTY_NAMES);
   const properties = Array.isArray(line.properties) ? line.properties : [];
+  let foundKey: string | null = null;
+  let foundName: string | null = null;
+
   for (const property of properties) {
     const name = String(property.name ?? "").trim().toLowerCase();
     const value = property.value == null ? "" : String(property.value).trim();
-    if (allowed.has(name) && value) {
-      return {
-        externalKey: value,
-        vendorName: line.vendor?.trim() || value,
-      };
+    if (allowed.has(name) && value && !foundKey) {
+      foundKey = value;
     }
+    if (nameProps.has(name) && value && !foundName) {
+      foundName = value;
+    }
+  }
+
+  if (foundKey) {
+    return {
+      externalKey: foundKey,
+      vendorName: foundName || line.vendor?.trim() || foundKey,
+    };
   }
 
   const sku = line.sku?.trim() ?? "";
   if (sku.includes("::")) {
     const key = sku.split("::")[0]?.trim() ?? "";
     if (key) {
-      return { externalKey: key, vendorName: line.vendor?.trim() || key };
+      return { externalKey: key, vendorName: foundName || line.vendor?.trim() || key };
     }
   }
 
-  const vendorName = line.vendor?.trim() || null;
+  const vendorName = foundName || line.vendor?.trim() || null;
   return { externalKey: null, vendorName };
 }
 

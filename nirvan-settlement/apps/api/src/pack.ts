@@ -103,6 +103,8 @@ async function writeGroups(
   }
 
   for (const [vendorId, group] of groups) {
+    const sources = new Set(group.filter((l) => money(l.deliveryAllocated) > 0).map((l) => l.deliverySource));
+    const deliverySource = sources.size === 1 ? [...sources][0] : sources.size > 1 ? "allowance" : "none";
     const settlement = await db.settlementLine.create({
       data: {
         monthPackId: packId,
@@ -112,6 +114,9 @@ async function writeGroups(
         commissionSum: dec(sum(group, "commissionAmount")),
         vendorNetSum: dec(sum(group, "vendorNet")),
         shippingSum: dec(sum(group, "shippingAmount")),
+        deliveryAllocated: dec(sum(group, "deliveryAllocated")),
+        deliverySource,
+        needsReview: group.some((l) => l.needsReview),
         orderLineCount: group.length,
         feeNotes: FEE_NOTES,
         status: kind === "payable" ? "qualified" : "blocked",
@@ -127,7 +132,10 @@ async function writeGroups(
   }
 }
 
-function sum(lines: OrderLine[], key: "commissionBase" | "commissionAmount" | "vendorNet" | "shippingAmount"): number {
+function sum(
+  lines: OrderLine[],
+  key: "commissionBase" | "commissionAmount" | "vendorNet" | "shippingAmount" | "deliveryAllocated",
+): number {
   return lines.reduce((total, line) => total + money(line[key]), 0);
 }
 
@@ -242,7 +250,7 @@ async function assertLinesStillQualified(db: PrismaClient, orderLineIds: string[
   for (const line of lines) {
     const open = line.adjustments.some((item) => item.status === "open");
     const windowOpen = line.returnWindowEndsAt != null && now.getTime() <= line.returnWindowEndsAt.getTime();
-    if (line.isPlatformOwn || !line.vendorId || !line.fulfilledAt || open || windowOpen) {
+    if (line.isPlatformOwn || !line.vendorId || !line.fulfilledAt || open || windowOpen || line.needsReview) {
       throw new HttpError(409, `Order line ${line.shopifyLineId} is no longer qualified.`);
     }
   }

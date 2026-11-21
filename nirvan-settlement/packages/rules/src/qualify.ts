@@ -14,6 +14,8 @@ export interface QualifyInput {
    * callers keep the fulfilment and return-window rules only.
    */
   financialStatus?: string | null;
+  /** True when line needs manual admin review (e.g. unattributable shipping or missing seller id). */
+  needsReview?: boolean;
 }
 
 export interface QualifyResult {
@@ -30,6 +32,9 @@ export interface QualifyResult {
 export function qualifyLine(input: QualifyInput): QualifyResult {
   if (input.isPlatformOwn) {
     return { qualified: false, status: "blocked", reason: "platform_own" };
+  }
+  if (input.needsReview) {
+    return { qualified: false, status: "blocked", reason: "needs_review" };
   }
   if (!input.vendorId) {
     return { qualified: false, status: "blocked", reason: "no_vendor" };

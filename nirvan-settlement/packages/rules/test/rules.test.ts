@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   addDays,
+  allocateOrderDelivery,
   calculateCommission,
   computeLineMoney,
   dubaiYearMonth,
@@ -13,6 +14,7 @@ import {
   isPlatformOwn,
   isPlatformOwnProduct,
   isQualified,
+  matchShippingLineToVendor,
   mixedVendorOrder,
   parseDeliveryAllowance,
   parseSellerSignal,
@@ -568,5 +570,283 @@ describe("Dubai month", () => {
   it("rolls the UTC evening of the 30th into the next Dubai month", () => {
     assert.equal(dubaiYearMonth(new Date("2026-09-30T22:00:00.000Z")), "2026-10");
     assert.equal(dubaiYearMonth(new Date("2026-10-01T00:00:00.000Z")), "2026-10");
+  });
+});
+
+describe("Shopify-sourced delivery allocation", () => {
+  it("Single vendor, line allowance only", () => {
+    const lines = [
+      {
+        shopifyLineId: "l1",
+        vendorId: "v1",
+        vendorName: "Rose Co",
+        webkulSellerId: "rose-1",
+        gross: 100,
+        discount: 0,
+        quantity: 1,
+        deliveryAllowance: 10,
+      },
+    ];
+    const shipping: Array<{ price: number; title: string }> = [];
+    const allocations = allocateOrderDelivery(lines, shipping, {
+      deliverySourcePriority: "line_allowance_first",
+    });
+
+    assert.equal(allocations.length, 1);
+    assert.equal(allocations[0].deliveryAllocated, 10);
+    assert.equal(allocations[0].deliverySource, "allowance");
+    assert.equal(allocations[0].needsReview, false);
+
+    const money = calculateCommission({
+      gross: 100,
+      discount: 0,
+      deliveryAllocated: allocations[0].deliveryAllocated,
+      deliverySource: allocations[0].deliverySource,
+      vatRegistered: false,
+    });
+    // commissionBase = 100 - 10 = 90; commission = 18; vendorNet = 90 - 18 + 10 = 82
+    assert.equal(money.commissionBase, 90);
+    assert.equal(money.commissionAmount, 18);
+    assert.equal(money.vendorNet, 82);
+    assert.equal(money.deliveryAllocated, 10);
+    assert.equal(money.deliverySource, "allowance");
+  });
+
+  it("One brand, multiple products, one shipping_line -> split by by_line_value and by full_to_brand", () => {
+    const lines = [
+      {
+        shopifyLineId: "l1",
+        vendorId: "v1",
+        vendorName: "Rose Co",
+        webkulSellerId: "rose-1",
+        gross: 100,
+        discount: 0,
+        quantity: 1,
+        deliveryAllowance: 0,
+      },
+      {
+        shopifyLineId: "l2",
+        vendorId: "v1",
+        vendorName: "Rose Co",
+        webkulSellerId: "rose-1",
+        gross: 200,
+        discount: 0,
+        quantity: 1,
+        deliveryAllowance: 0,
+      },
+    ];
+    const shipping = [{ price: 30, title: "Rose Co Shipping", code: "rose-1" }];
+    const vendors = [{ id: "v1", name: "Rose Co", webkulSellerId: "rose-1" }];
+
+    // 1) split by by_line_value: 100/(100+200) = 1/3 -> 10 AED, 200/300 = 2/3 -> 20 AED
+    const byValueAlloc = allocateOrderDelivery(lines, shipping, {
+      vendors,
+      deliverySourcePriority: "line_allowance_first",
+      brandShippingSplit: "by_line_value",
+    });
+
+    assert.equal(byValueAlloc[0].deliveryAllocated, 10);
+    assert.equal(byValueAlloc[0].deliverySource, "shipping_line");
+    assert.equal(byValueAlloc[1].deliveryAllocated, 20);
+    assert.equal(byValueAlloc[1].deliverySource, "shipping_line");
+
+    const m1 = calculateCommission({
+      gross: 100,
+      discount: 0,
+      deliveryAllocated: byValueAlloc[0].deliveryAllocated,
+      deliverySource: byValueAlloc[0].deliverySource,
+      vatRegistered: false,
+    });
+    const m2 = calculateCommission({
+      gross: 200,
+      discount: 0,
+      deliveryAllocated: byValueAlloc[1].deliveryAllocated,
+      deliverySource: byValueAlloc[1].deliverySource,
+      vatRegistered: false,
+    });
+    // m1: base = 90, comm = 18, net = 72 + 10 = 82
+    // m2: base = 180, comm = 36, net = 144 + 20 = 164
+    // total net = 82 + 164 = 246
+    assert.equal(m1.vendorNet, 82);
+    assert.equal(m2.vendorNet, 164);
+    assert.equal(m1.vendorNet + m2.vendorNet, 246);
+
+    // 2) split by full_to_brand: line 1 gets full 30, line 2 gets 0
+    const byFullAlloc = allocateOrderDelivery(lines, shipping, {
+      vendors,
+      deliverySourcePriority: "line_allowance_first",
+      brandShippingSplit: "full_to_brand",
+    });
+
+    assert.equal(byFullAlloc[0].deliveryAllocated, 30);
+    assert.equal(byFullAlloc[0].deliverySource, "shipping_line");
+    assert.equal(byFullAlloc[1].deliveryAllocated, 0);
+    assert.equal(byFullAlloc[1].deliverySource, "none");
+
+    const mFull1 = calculateCommission({
+      gross: 100,
+      discount: 0,
+      deliveryAllocated: byFullAlloc[0].deliveryAllocated,
+      deliverySource: byFullAlloc[0].deliverySource,
+      vatRegistered: false,
+    });
+    const mFull2 = calculateCommission({
+      gross: 200,
+      discount: 0,
+      deliveryAllocated: byFullAlloc[1].deliveryAllocated,
+      deliverySource: byFullAlloc[1].deliverySource,
+      vatRegistered: false,
+    });
+    // mFull1: base = 70, comm = 14, net = 56 + 30 = 86
+    // mFull2: base = 200, comm = 40, net = 160 + 0 = 160
+    // total net = 86 + 160 = 246! Identical total vendor net for the brand
+    assert.equal(mFull1.vendorNet, 86);
+    assert.equal(mFull2.vendorNet, 160);
+    assert.equal(mFull1.vendorNet + mFull2.vendorNet, 246);
+  });
+
+  it("Two brands mixed cart with per-line allowances", () => {
+    const lines = [
+      {
+        shopifyLineId: "l1",
+        vendorId: "v1",
+        vendorName: "Rose Co",
+        webkulSellerId: "rose-1",
+        gross: 100,
+        discount: 0,
+        quantity: 1,
+        deliveryAllowance: 15,
+      },
+      {
+        shopifyLineId: "l2",
+        vendorId: "v2",
+        vendorName: "Oud Co",
+        webkulSellerId: "oud-2",
+        gross: 150,
+        discount: 0,
+        quantity: 1,
+        deliveryAllowance: 25,
+      },
+    ];
+    const vendors = [
+      { id: "v1", name: "Rose Co", webkulSellerId: "rose-1" },
+      { id: "v2", name: "Oud Co", webkulSellerId: "oud-2" },
+    ];
+    const allocations = allocateOrderDelivery(lines, [], {
+      vendors,
+      deliverySourcePriority: "line_allowance_first",
+    });
+
+    assert.equal(allocations[0].deliveryAllocated, 15);
+    assert.equal(allocations[0].deliverySource, "allowance");
+    assert.equal(allocations[0].needsReview, false);
+
+    assert.equal(allocations[1].deliveryAllocated, 25);
+    assert.equal(allocations[1].deliverySource, "allowance");
+    assert.equal(allocations[1].needsReview, false);
+  });
+
+  it("Multi-brand + single shipping total -> needs_review", () => {
+    const lines = [
+      {
+        shopifyLineId: "l1",
+        vendorId: "v1",
+        vendorName: "Rose Co",
+        webkulSellerId: "rose-1",
+        gross: 100,
+        discount: 0,
+        quantity: 1,
+        deliveryAllowance: 0,
+      },
+      {
+        shopifyLineId: "l2",
+        vendorId: "v2",
+        vendorName: "Oud Co",
+        webkulSellerId: "oud-2",
+        gross: 150,
+        discount: 0,
+        quantity: 1,
+        deliveryAllowance: 0,
+      },
+    ];
+    const vendors = [
+      { id: "v1", name: "Rose Co", webkulSellerId: "rose-1" },
+      { id: "v2", name: "Oud Co", webkulSellerId: "oud-2" },
+    ];
+    // Order has a single shipping total that doesn't name either vendor
+    const shipping = [{ price: 25, title: "Standard Delivery", code: "standard" }];
+
+    const allocations = allocateOrderDelivery(lines, shipping, {
+      vendors,
+      deliverySourcePriority: "line_allowance_first",
+    });
+
+    assert.equal(allocations[0].needsReview, true);
+    assert.equal(allocations[0].reviewReason, "unattributable_shipping");
+    assert.equal(allocations[1].needsReview, true);
+    assert.equal(allocations[1].reviewReason, "unattributable_shipping");
+
+    // Qualification blocks lines that need review
+    const q1 = qualifyLine({
+      isPlatformOwn: false,
+      vendorId: "v1",
+      fulfilledAt: new Date("2026-10-01"),
+      returnWindowEndsAt: new Date("2026-10-15"),
+      hasOpenAdjustment: false,
+      now: new Date("2026-10-20"),
+      financialStatus: "paid",
+      needsReview: allocations[0].needsReview,
+    });
+    assert.equal(q1.qualified, false);
+    assert.equal(q1.status, "blocked");
+    assert.equal(q1.reason, "needs_review");
+  });
+
+  it("Own product / hamper still net 0 to vendors", () => {
+    const lines = [
+      {
+        shopifyLineId: "l-own",
+        vendorId: null,
+        vendorName: "Nirvan Earth",
+        isPlatformOwn: true,
+        gross: 120,
+        discount: 0,
+        quantity: 1,
+        deliveryAllowance: 19,
+      },
+    ];
+    const allocations = allocateOrderDelivery(lines, [{ price: 19, title: "Delivery" }]);
+    assert.equal(allocations[0].deliveryAllocated, 0);
+    assert.equal(allocations[0].deliverySource, "none");
+    assert.equal(allocations[0].needsReview, false);
+
+    const money = calculateCommission({
+      gross: 120,
+      discount: 0,
+      deliveryAllocated: allocations[0].deliveryAllocated,
+      isPlatformOwn: true,
+    });
+    assert.equal(money.skipped, true);
+    assert.equal(money.vendorNet, 0);
+    assert.equal(money.commissionBase, 0);
+    assert.equal(money.commissionAmount, 0);
+  });
+
+  it("Missing seller id on non-own line -> needs_review", () => {
+    const lines = [
+      {
+        shopifyLineId: "l-orphan",
+        vendorId: null,
+        vendorName: null,
+        webkulSellerId: null,
+        isPlatformOwn: false,
+        gross: 80,
+        discount: 0,
+        quantity: 1,
+      },
+    ];
+    const allocations = allocateOrderDelivery(lines, []);
+    assert.equal(allocations[0].needsReview, true);
+    assert.equal(allocations[0].reviewReason, "no_seller_id");
   });
 });

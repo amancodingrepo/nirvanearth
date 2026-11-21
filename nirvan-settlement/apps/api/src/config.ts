@@ -24,6 +24,9 @@ export interface AppConfig {
   enablePayoutTrigger: boolean;
   stripeWebhookSecret: string;
   webkulPropertyNames: string[];
+  deliveryPropertyNames: string[];
+  deliverySourcePriority: "line_allowance_first" | "brand_shipping_first" | "none";
+  brandShippingSplit: "full_to_brand" | "by_line_value" | "by_qty";
 }
 
 function splitList(value: string | undefined): string[] {
@@ -90,7 +93,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     allowLive,
     enablePayoutTrigger: env.ENABLE_PAYOUT_TRIGGER === "true",
     stripeWebhookSecret: env.STRIPE_WEBHOOK_SECRET ?? "",
-    webkulPropertyNames: splitList(env.WEBKUL_PROPERTY_NAMES).map((name) => name.toLowerCase()),
+    webkulPropertyNames: splitList(env.WEBKUL_PROPERTY_NAMES ?? env.SELLER_PROPERTY_NAMES).map((name) =>
+      name.toLowerCase(),
+    ),
+    deliveryPropertyNames: splitList(
+      env.DELIVERY_PROPERTY_NAMES ?? env.DELIVERY_ALLOWANCE_PROPERTY_NAMES,
+    ).map((name) => name.toLowerCase()),
+    deliverySourcePriority:
+      env.DELIVERY_SOURCE_PRIORITY === "brand_shipping_first" ||
+      env.DELIVERY_SOURCE_PRIORITY === "none"
+        ? env.DELIVERY_SOURCE_PRIORITY
+        : "line_allowance_first",
+    brandShippingSplit:
+      env.BRAND_SHIPPING_SPLIT === "full_to_brand" || env.BRAND_SHIPPING_SPLIT === "by_qty"
+        ? env.BRAND_SHIPPING_SPLIT
+        : "by_line_value",
   };
 }
 

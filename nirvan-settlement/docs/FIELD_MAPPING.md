@@ -1,36 +1,62 @@
-# Field mapping (test mode)
+# Field mapping (Shopify-sourced delivery & free Webkul path)
 
-Rules version `2026-11-11`. Shopify Admin order payload and Webkul values written onto the line. There is no separate Webkul API client in this app.
+Rules version `2026-11-21`. Shopify Admin order payload and Webkul values written onto the line.
+There is **no paid Webkul API required** or used. Delivery amounts come directly from the Shopify order (line item properties and/or order shipping lines).
 
-| Shopify / Webkul field | Settlement meaning | Rule use |
-|------------------------|--------------------|----------|
+## Shopify to Settlement Mapping
+
+| Shopify / Webkul field | Settlement meaning | Rule use & Calculation |
+|------------------------|--------------------|------------------------|
 | `line_items.price` × `line_items.quantity` | Listed product value before discount (AED) | `gross`. May include VAT and an included delivery allowance. |
 | `line_items.discount_allocations[].amount`, else `line_items.total_discount` | Discount on that line | Subtracted first. Commission uses the discounted value. |
-| `line_items.quantity` | Units sold | Multiplies `price` into `gross`. The delivery allowance property is a line total, not a per-unit amount. |
-| Line property `webkul_seller_id` (also `seller_id`, `seller`, `seller id`, `vendor_id`, `vendor id`, `webkul_seller`, `_seller`, `_seller_id`) | Webkul seller id | Matches `vendors.webkul_seller_id` or `external_key`. Extra names come from `WEBKUL_PROPERTY_NAMES` or the active rule's `sellerPropertyNames`. A live shop line-property dump was not re-sampled in the 30 Oct intake change, so this set stays the known Webkul and Shopify names until a real order shows another key. |
-| SKU prefix `sellerKey::sku` | Fallback seller id | Used when no seller property is present. |
-| `line_items.vendor` | Seller display name | Fallback match on `vendors.name`. Also an own-product signal when the name is `Nirvan Earth` (`PLATFORM_OWN_VENDOR_NAMES`). |
-| `line_items.tax_lines[].price` and `title` | Tax charged on the line | Summed into `tax_amount`. Treated as vendor VAT only when the matched vendor has `vat_registered = true` and the title is stored as returned by Shopify. |
-| `order.taxes_included` | Whether VAT sits inside `price` | `true`: subtract vendor VAT before the 20%. `false`: show VAT and do not subtract it again. Then add vendor VAT onto vendor entitlement. |
-| `vendors.vat_registered` | VAT-registered supplier | `false`: no vendor VAT line, even if Shopify sent a tax amount. New unknown sellers are created as non-VAT. |
-| Line property `delivery_allowance` (also `included_delivery`, `included_delivery_allowance`, `nirvan_delivery_allowance`) | Agreed delivery allowance included in the listed price | Subtracted from the commission base. Missing or non-numeric: **0** in test mode. |
-| Line property `delivery_allocation` (`vendor`, `platform`, `unassigned`) | Older commercial flag | A positive allowance is stored as **`vendor`** and added to vendor entitlement. `platform` and `unassigned` on a positive amount are overridden by the 11 Nov 2026 lock. Amount 0 stays `unassigned`. |
-| `order.shipping_lines[].price` | Separate checkout shipping | Stored on the order as `shipping_total` with allocation `platform`. Not commissioned and not added to vendor net. |
-| `line_items.product_tags`, product id, vendor name | Own catalogue / gift hamper | Tags `nirvan-own`, `gift-hamper`, vendor `Nirvan Earth`, `PLATFORM_OWN_PRODUCT_IDS`. Excluded from third-party settlement. |
-| `order.financial_status` | Paid, partial, refunded, voided | Qualifies only for `paid`, `partially_paid`, `partially_refunded`. `refunded` blocks as `refunded`. `pending` and other unpaid statuses block as `unpaid`. `voided` blocks as `cancelled`. Ingest still accepts `refunded` so the line can be stored and blocked. |
-| `order.cancelled_at` | Order cancelled | Blocks the line as `cancelled`. |
-| `order.fulfillment_status`, `fulfillments[].created_at`, `fulfillments[].line_items[].id` | Fulfilled at | Required before the return window starts. Unfulfilled stays `open` / `not_fulfilled`. |
-| `order.refunds[].refund_line_items` | Refund against a line | Open adjustment. Blocks qualification until resolved. |
-| `nirvan_adjustments` | Chargeback, dispute, or other hold | Same open-adjustment gate. Not a Shopify field. Test and manual use. |
-| `order.currency` | Settlement currency | AED only. Other currencies are rejected at ingest. |
-| `vendors.payout_method` | How that vendor is paid | `stripe_connect` (default on auto-create) or `manual_bank`. Copied onto the settlement line when the pack is generated. Later edits do not rewrite a closed pack. |
+| `line_items.quantity` | Units sold | Multiplies `price` into `gross`. Used for `by_qty` shipping line split. |
+| Line properties: `webkul_seller_id`, `seller_id`, `seller`, `seller id`, `vendor_id`, `vendor id`, `webkul_seller`, `_seller`, `_seller_id`, `brand_id`, `brand id`, `brand`, `wk_seller_id`, `wk_seller` | Webkul / brand seller ID | Maps to `vendors.webkul_seller_id` or `external_key`. Extra names configurable via `WEBKUL_PROPERTY_NAMES`. If seller ID is unknown, a vendor is auto-created (`active: true`, `vatRegistered: false`, `payoutMethod: stripe_connect`). If missing on a third-party product and not matched by vendor name in DB, marks `needsReview = true`. |
+| Line properties: `seller_name`, `seller name`, `brand_name`, `brand name`, `vendor_name`, `vendor name`, `webkul_seller_name` | Seller / brand display name | Used as vendor name if auto-created, or for brand shipping line matching. |
+| SKU prefix `sellerKey::sku` | Fallback seller ID | Used when no seller property is present. |
+| `line_items.vendor` | Seller display name | Fallback match on `vendors.name`. Also an own-product signal when matching `PLATFORM_OWN_VENDOR_NAMES` (e.g. `Nirvan Earth`). |
+| Line properties: `delivery_allowance`, `included_delivery`, `included_delivery_allowance`, `nirvan_delivery_allowance`, `shipping_allowance` | Agreed per-line delivery allowance included in product price | Configurable via `DELIVERY_PROPERTY_NAMES`. Subtracted from the commission base: `commissionBase = productValueAfterDiscounts - vendorVat - allocatedDelivery`. Passed 100% to vendor: `vendorNet = commissionBase - commission + vendorVat + allocatedDelivery`. |
+| `order.shipping_lines[].price`, `title`, `code` | Shopify order shipping line | Matched to a vendor if `title` or `code` contains the vendor's `webkulSellerId`, `externalKey`, or name. When allocated to a vendor, delivery is excluded from commission base and passed 100% to vendor net. |
+| `line_items.tax_lines[].price` and `title` | Tax charged on the line | Summed into `tax_amount`. Treated as vendor VAT only when matched vendor has `vat_registered = true`. |
+| `order.taxes_included` | Whether VAT sits inside `price` | `true`: subtract vendor VAT before the 20% commission. `false`: show VAT and do not subtract it from base. Then add vendor VAT onto vendor net. |
+| `vendors.vat_registered` | VAT-registered supplier | `false`: no vendor VAT line. Auto-created vendors default to `false`. |
+| `vendors.delivery_mode_override` | Per-vendor delivery mode | Optional override: `line_allowance`, `brand_shipping`, or `none`. |
+| `line_items.product_tags`, product id, vendor name | Own catalogue / gift hamper | Tags `nirvan-own`, `gift-hamper`, vendor `Nirvan Earth`. Excluded from third-party vendor settlement (vendor net = 0). |
+| `order.financial_status` | Financial status | Must be `paid`, `partially_paid`, or `partially_refunded` to qualify. `refunded` blocks qualification. |
+| `order.refunds[].refund_line_items` | Customer refund | Blocks qualification as `open_adjustment` until resolved. |
 
-## Gaps and test-mode defaults
+---
 
-| Gap | What the API does not give | Test-mode default |
-|-----|----------------------------|-------------------|
-| Included delivery allowance | Shopify has no standard field for a delivery amount baked into the product price. | 0 until a line property is set. Separate `shipping_lines` are not treated as this allowance. Test order #9004 sets `included_delivery_allowance` = 10 on a VAT line priced at 115. Commission base is 100. The AED 10 is allocated to the vendor. Vendor net is 95. |
-| Who keeps the allowance | The 11 Nov 2026 lock assigns a positive embedded allowance to the vendor. | Stored as `vendor`. It is excluded from the commission base and included in vendor net. |
-| Webkul seller API | This app does not call Webkul. Seller id is whatever Webkul writes onto the Shopify line. | Match property, then `sellerKey::sku`, then vendor name. A new signal creates a vendor: VAT off, payout `stripe_connect`, no Stripe account, active. Platform-own lines are not given a vendor. |
-| VAT registration | Shopify tax lines do not say the vendor is VAT-registered. | `vendors.vat_registered`. Unknown new vendors are non-VAT, so their tax is not a vendor VAT line. |
-| Per-unit allowance | A property named like a unit rate would be wrong. | The property is the line total in AED. |
+## Delivery Allocation Strategy
+
+The settlement engine resolves delivery amounts for each line using `allocateOrderDelivery`:
+
+1. **Priority Rule (`deliverySourcePriority`)**:
+   - `line_allowance_first` (default): If line has a per-line delivery allowance property, allocate that as `allowance`. If not, allocate from matching brand `shipping_lines`.
+   - `brand_shipping_first`: Allocate from matching brand `shipping_lines` first. If no matching shipping line, fall back to line allowance property.
+   - `none`: Do not allocate delivery to vendors (stays with platform).
+
+2. **Brand Shipping Split (`brandShippingSplit`)**:
+   - When a brand has multiple product lines in an order and a single brand shipping line amount:
+     - `by_line_value` (default): Pro-rate shipping amount across brand lines by discounted gross value.
+     - `full_to_brand`: Allocate the entire brand shipping amount to the first eligible line of that brand (other lines receive 0).
+     - `by_qty`: Pro-rate shipping amount across brand lines by item quantity.
+
+3. **Multi-Brand Cart Ambiguity Gate (`needsReview`)**:
+   - If an order contains products from multiple third-party brands and has an unattributable order-level shipping charge (and third-party lines lack per-line allowances), the engine **does not guess**.
+   - It sets `needsReview = true`, `status = "blocked"`, and `blockReason = "needs_review"`.
+   - These lines are excluded from auto-payable settlement packs until reviewed by an admin.
+
+4. **Platform Own Products / Gift Hampers**:
+   - Excluded from vendor settlement (vendorNet = 0).
+   - Checkout shipping rules for own products (AED 19 under AED 199) remain platform-side reporting only.
+
+---
+
+## Environment Variables for Line Properties & Delivery
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `DELIVERY_SOURCE_PRIORITY` | `line_allowance_first` | Delivery source preference: `line_allowance_first`, `brand_shipping_first`, or `none`. |
+| `BRAND_SHIPPING_SPLIT` | `by_line_value` | Split method for brand shipping across multiple lines: `by_line_value`, `full_to_brand`, or `by_qty`. |
+| `DELIVERY_PROPERTY_NAMES` | `delivery_allowance,included_delivery,included_delivery_allowance,nirvan_delivery_allowance,shipping_allowance` | Comma-separated list of line item property names to check for delivery allowance. |
+| `WEBKUL_PROPERTY_NAMES` | `webkul_seller_id,seller_id,seller,seller id,vendor_id,vendor id,webkul_seller,_seller,_seller_id,brand_id,brand id,brand,wk_seller_id,wk_seller` | Comma-separated list of line item property names to check for seller / brand ID. |

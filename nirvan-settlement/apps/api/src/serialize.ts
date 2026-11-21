@@ -19,6 +19,9 @@ export function presentLine(line: {
   shippingAllocation: string;
   deliveryAllowance?: Decimalish;
   deliveryAllocation?: string;
+  deliveryAllocated?: Decimalish;
+  deliverySource?: string;
+  needsReview?: boolean;
   commissionBase: Decimalish;
   commissionAmount: Decimalish;
   vendorNet: Decimalish;
@@ -55,6 +58,9 @@ export function presentLine(line: {
     shippingAmount: money(line.shippingAmount),
     deliveryAllowance: money(line.deliveryAllowance ?? 0),
     deliveryAllocation: line.deliveryAllocation ?? "unassigned",
+    deliveryAllocated: money(line.deliveryAllocated ?? 0),
+    deliverySource: line.deliverySource ?? "none",
+    needsReview: Boolean(line.needsReview),
     orderShippingTotal: line.order ? money(line.order.shippingTotal) : 0,
     ownProductSubtotal: line.order ? money(line.order.ownProductSubtotal ?? 0) : 0,
     expectedOwnDelivery: line.order ? money(line.order.expectedOwnDelivery ?? 0) : 0,
@@ -85,6 +91,9 @@ export function presentPack(pack: {
     commissionSum: Decimalish;
     vendorNetSum: Decimalish;
     shippingSum: Decimalish;
+    deliveryAllocated?: Decimalish;
+    deliverySource?: string;
+    needsReview?: boolean;
     orderLineCount: number;
     feeNotes: string | null;
     status: string;
@@ -151,6 +160,9 @@ export function presentPack(pack: {
       commissionBaseSum: money(line.commissionBaseSum),
       commissionSum: money(line.commissionSum),
       shippingSum: money(line.shippingSum),
+      deliveryAllocated: money(line.deliveryAllocated ?? 0),
+      deliverySource: line.deliverySource ?? "none",
+      needsReview: Boolean(line.needsReview),
       vendorVatSum: lineVat(line),
       vendorNetSum: money(line.vendorNetSum),
       ruleNetSum: ruleNet(line),

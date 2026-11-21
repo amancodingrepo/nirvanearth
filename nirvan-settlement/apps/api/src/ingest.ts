@@ -1,14 +1,17 @@
 import type { Prisma, PrismaClient } from "@prisma/client";
 import {
+  allocateOrderDelivery,
   calculateCommission,
   expectedOwnProductDeliveryAed,
   isPlatformOwn,
+  lockDeliveryAllocation,
   parseDeliveryAllowance,
   qualifyLine,
   resolveSeller,
   returnWindowEndsAt,
   roundMoney,
   type DeliveryAllocation,
+  type DeliverySource,
 } from "@nirvan/rules";
 import { recordAudit } from "./audit.ts";
 import type { AppConfig } from "./config.ts";
@@ -85,12 +88,205 @@ export async function ingestShopifyOrder(
     },
   });
 
-  const seenLineIds: string[] = [];
-  for (const line of order.line_items ?? []) {
+  const sellerPropertyNames = [...rules.sellerPropertyNames, ...config.webkulPropertyNames];
+  const deliveryPropertyNames = [...rules.deliveryPropertyNames, ...config.deliveryPropertyNames];
+
+  interface LinePrep {
+    line: ShopifyLineItem;
+    shopifyLineId: string;
+    own: boolean;
+    vendorId: string | null;
+    vendor: any | null;
+    sellerKey: string | null;
+    quantity: number;
+    gross: number;
+    discount: number;
+    taxAmount: number;
+    lineAllowance: number;
+  }
+
+  const preparedLines: LinePrep[] = [];
+  const linesDiscountedGross = (order.line_items ?? []).map((l) =>
+    Math.max(0, roundMoney(Number(l.price ?? 0) * Number(l.quantity ?? 1) - lineDiscount(l))),
+  );
+  const totalOrderGross = linesDiscountedGross.reduce((s, g) => s + g, 0);
+  const orderTotalTax = Number(order.total_tax ?? 0);
+
+  for (let i = 0; i < (order.line_items ?? []).length; i++) {
+    const line = order.line_items![i];
     const shopifyLineId = String(line.id);
-    seenLineIds.push(shopifyLineId);
-    const propertyNames = [...rules.sellerPropertyNames, ...config.webkulPropertyNames];
-    await upsertLine(db, ruledConfig, order, line, shopifyOrderId, paidAt, taxesIncluded, rules, propertyNames);
+    const own = isPlatformOwn(
+      { tags: line.product_tags, id: line.product_id },
+      { vendor: line.vendor },
+      config.ownProducts,
+    );
+    const seller = own ? null : resolveSeller(line, undefined, { propertyNames: sellerPropertyNames });
+    const sellerKey = seller?.webkulSellerId ?? null;
+    const vendorId = own ? null : await resolveVendorId(db, line, sellerPropertyNames);
+    const vendor = vendorId ? await db.vendor.findUnique({ where: { id: vendorId } }) : null;
+
+    const quantity = Number(line.quantity ?? 1);
+    const gross = roundMoney(Number(line.price ?? 0) * quantity);
+    const discount = lineDiscount(line);
+    let taxAmount = roundMoney(
+      (line.tax_lines ?? []).reduce((sum, tax) => sum + Number(tax.price ?? 0), 0),
+    );
+    if (taxAmount === 0 && orderTotalTax > 0 && totalOrderGross > 0) {
+      taxAmount = roundMoney(orderTotalTax * (linesDiscountedGross[i] / totalOrderGross));
+    }
+
+    const shopifyDelivery = parseDeliveryAllowance(line, { propertyNames: deliveryPropertyNames });
+    const lineAllowance =
+      shopifyDelivery.source === "property"
+        ? shopifyDelivery.amount
+        : vendor?.defaultDeliveryAllowance != null && Number(vendor.defaultDeliveryAllowance) > 0
+          ? roundMoney(Number(vendor.defaultDeliveryAllowance))
+          : shopifyDelivery.amount;
+
+    preparedLines.push({
+      line,
+      shopifyLineId,
+      own,
+      vendorId,
+      vendor,
+      sellerKey,
+      quantity,
+      gross,
+      discount,
+      taxAmount,
+      lineAllowance,
+    });
+  }
+
+  const effectiveShippingLines =
+    (order.shipping_lines ?? []).length > 0
+      ? (order.shipping_lines ?? []).map((s) => ({
+          price: Number(s.price ?? 0),
+          title: s.title,
+          code: s.code,
+        }))
+      : shippingTotal > 0
+        ? [{ price: shippingTotal, title: "Standard Delivery", code: "shipping" }]
+        : [];
+
+  const knownVendors = preparedLines
+    .map((p) => p.vendor)
+    .filter((v): v is NonNullable<typeof v> => Boolean(v))
+    .map((v) => ({
+      id: v.id,
+      name: v.name,
+      webkulSellerId: v.webkulSellerId,
+      externalKey: v.externalKey,
+      deliveryModeOverride: v.deliveryModeOverride,
+    }));
+
+  const orderLinesForDelivery = preparedLines.map((p) => ({
+    shopifyLineId: p.shopifyLineId,
+    vendorId: p.vendorId,
+    vendorName: p.vendor?.name ?? p.line.vendor,
+    webkulSellerId: p.vendor?.webkulSellerId ?? p.sellerKey,
+    isPlatformOwn: p.own,
+    gross: p.gross,
+    discount: p.discount,
+    quantity: p.quantity,
+    deliveryAllowance: p.lineAllowance,
+    deliveryModeOverride: p.vendor?.deliveryModeOverride,
+  }));
+
+  const allocations = allocateOrderDelivery(orderLinesForDelivery, effectiveShippingLines, {
+    vendors: knownVendors,
+    deliverySourcePriority: rules.deliverySourcePriority,
+    brandShippingSplit: rules.brandShippingSplit,
+  });
+  const allocMap = new Map(allocations.map((a) => [a.shopifyLineId, a]));
+
+  const seenLineIds: string[] = [];
+  for (const p of preparedLines) {
+    seenLineIds.push(p.shopifyLineId);
+    const alloc = allocMap.get(p.shopifyLineId) ?? {
+      deliveryAllocated: 0,
+      deliverySource: "none" as const,
+      needsReview: !p.own && !p.vendorId,
+    };
+    const lineNeedsReview = Boolean(alloc.needsReview || (!p.own && !p.vendorId));
+    const vatRegistered = Boolean(p.vendor?.vatRegistered);
+    const discountedGross = roundMoney(p.gross - p.discount);
+    const vendorVatRate = vatRegistered && p.vendor?.vatRate != null ? Number(p.vendor.vatRate) : null;
+    const vendorVat = vatRegistered
+      ? (vendorVatRate != null ? roundMoney(discountedGross * vendorVatRate) : p.taxAmount)
+      : 0;
+    const vendorCommission =
+      p.vendor?.commissionRate != null ? Number(p.vendor.commissionRate) : rules.commissionRate;
+    const fulfilledAt = fulfillmentTime(order, p.line.id);
+
+    const money = calculateCommission({
+      gross: p.gross,
+      discount: p.discount,
+      vendorVat,
+      vatRegistered,
+      taxesIncluded,
+      commissionRate: vendorCommission,
+      includeVendorVatInNet: rules.includeVendorVatInNet,
+      excludeDeliveryAllowanceFromCommissionBase: rules.excludeDeliveryAllowanceFromCommissionBase,
+      deliveryAllowance: p.lineAllowance,
+      deliveryAllocation: lockDeliveryAllocation(p.lineAllowance, "unassigned"),
+      deliveryAllocated: alloc.deliveryAllocated,
+      deliverySource: alloc.deliverySource,
+      needsReview: lineNeedsReview,
+      isPlatformOwn: p.own,
+    });
+
+    const data = {
+      vendorId: p.vendorId,
+      isPlatformOwn: p.own,
+      title: p.line.title ?? "Item",
+      quantity: p.quantity,
+      gross: dec(money.gross),
+      discount: dec(money.discount),
+      productNet: dec(money.productNetExVat),
+      vendorVat: dec(money.vendorVat),
+      taxAmount: dec(p.taxAmount),
+      taxesIncluded,
+      shippingAmount: dec(0),
+      shippingAllocation: "unassigned",
+      deliveryAllowance: dec(money.deliveryAllowance),
+      deliveryAllocation: money.deliveryAllocation,
+      deliveryAllocated: dec(money.deliveryAllocated),
+      deliverySource: money.deliverySource,
+      needsReview: money.needsReview,
+      commissionBase: dec(money.commissionBase),
+      commissionAmount: dec(money.commissionAmount),
+      vendorNet: dec(money.vendorNet),
+      paidAt,
+      fulfilledAt,
+      returnWindowEndsAt: fulfilledAt ? returnWindowEndsAt(fulfilledAt, config.returnWindowDays) : null,
+    };
+
+    const existing = await db.orderLine.findUnique({
+      where: { shopifyOrderId_shopifyLineId: { shopifyOrderId, shopifyLineId: p.shopifyLineId } },
+    });
+
+    if (existing?.status === "packed") {
+      await db.orderLine.update({
+        where: { id: existing.id },
+        data: {
+          title: data.title,
+          fulfilledAt: data.fulfilledAt,
+          returnWindowEndsAt: data.returnWindowEndsAt,
+        },
+      });
+    } else if (existing) {
+      await db.orderLine.update({ where: { id: existing.id }, data });
+    } else {
+      await db.orderLine.create({
+        data: {
+          ...data,
+          shopifyOrderId,
+          shopifyLineId: p.shopifyLineId,
+          status: "open",
+        },
+      });
+    }
   }
 
   await syncRefunds(db, order, shopifyOrderId);
@@ -117,124 +313,6 @@ export async function ingestShopifyOrder(
   }
 
   return { shopifyOrderId, lineCount: seenLineIds.length };
-}
-
-async function upsertLine(
-  db: PrismaClient,
-  config: AppConfig,
-  order: ShopifyOrder,
-  line: ShopifyLineItem,
-  shopifyOrderId: string,
-  paidAt: Date,
-  taxesIncluded: boolean,
-  rules: RulePayload,
-  propertyNames: string[] = [],
-): Promise<void> {
-  const own = isPlatformOwn(
-    { tags: line.product_tags, id: line.product_id },
-    { vendor: line.vendor },
-    config.ownProducts,
-  );
-
-  const vendorId = own ? null : await resolveVendorId(db, line, propertyNames);
-  const quantity = Number(line.quantity ?? 1);
-  const gross = roundMoney(Number(line.price ?? 0) * quantity);
-  const discount = lineDiscount(line);
-  const taxAmount = roundMoney(
-    (line.tax_lines ?? []).reduce((sum, tax) => sum + Number(tax.price ?? 0), 0),
-  );
-
-  const vendor = vendorId ? await db.vendor.findUnique({ where: { id: vendorId } }) : null;
-  const vatRegistered = Boolean(vendor?.vatRegistered);
-
-  // If vendor has a configured vatRate, compute VAT from discounted price.
-  // Otherwise fall back to Shopify's tax_lines amount.
-  const discountedGross = roundMoney(gross - discount);
-  const vendorVatRate = vatRegistered && vendor?.vatRate != null ? Number(vendor.vatRate) : null;
-  const vendorVat = vatRegistered
-    ? (vendorVatRate != null ? roundMoney(discountedGross * vendorVatRate) : taxAmount)
-    : 0;
-
-  // Use Shopify line property if present; fall back to vendor's default delivery allowance.
-  const shopifyDelivery = parseDeliveryAllowance(line);
-  const delivery =
-    shopifyDelivery.source === "property"
-      ? shopifyDelivery
-      : vendor?.defaultDeliveryAllowance != null && Number(vendor.defaultDeliveryAllowance) > 0
-        ? { amount: roundMoney(Number(vendor.defaultDeliveryAllowance)), allocation: "vendor" as const, source: "property" as const }
-        : shopifyDelivery;
-
-  const vendorCommission =
-    vendor?.commissionRate != null ? Number(vendor.commissionRate) : rules.commissionRate;
-
-  const fulfilledAt = fulfillmentTime(order, line.id);
-  const money = calculateCommission({
-    gross,
-    discount,
-    vendorVat,
-    vatRegistered,
-    taxesIncluded,
-    commissionRate: vendorCommission,
-    includeVendorVatInNet: rules.includeVendorVatInNet,
-    excludeDeliveryAllowanceFromCommissionBase: rules.excludeDeliveryAllowanceFromCommissionBase,
-    shippingAmount: 0,
-    deliveryAllowance: delivery.amount,
-    deliveryAllocation: delivery.allocation,
-    isPlatformOwn: own,
-  });
-
-  const data = {
-    vendorId,
-    isPlatformOwn: own,
-    title: line.title ?? "Item",
-    quantity,
-    gross: dec(money.gross),
-    discount: dec(money.discount),
-    productNet: dec(money.productNetExVat),
-    vendorVat: dec(money.vendorVat),
-    taxAmount: dec(taxAmount),
-    taxesIncluded,
-    shippingAmount: dec(0),
-    shippingAllocation: "unassigned",
-    deliveryAllowance: dec(money.deliveryAllowance),
-    deliveryAllocation: money.deliveryAllocation,
-    commissionBase: dec(money.commissionBase),
-    commissionAmount: dec(money.commissionAmount),
-    vendorNet: dec(money.vendorNet),
-    paidAt,
-    fulfilledAt,
-    returnWindowEndsAt: fulfilledAt ? returnWindowEndsAt(fulfilledAt, config.returnWindowDays) : null,
-  };
-
-  const existing = await db.orderLine.findUnique({
-    where: { shopifyOrderId_shopifyLineId: { shopifyOrderId, shopifyLineId: String(line.id) } },
-  });
-
-  if (existing?.status === "packed") {
-    await db.orderLine.update({
-      where: { id: existing.id },
-      data: {
-        title: data.title,
-        fulfilledAt: data.fulfilledAt,
-        returnWindowEndsAt: data.returnWindowEndsAt,
-      },
-    });
-    return;
-  }
-
-  if (existing) {
-    await db.orderLine.update({ where: { id: existing.id }, data });
-  } else {
-    await db.orderLine.create({
-      data: {
-        ...data,
-        shopifyOrderId,
-        shopifyLineId: String(line.id),
-        status: "open",
-      },
-    });
-  }
-
 }
 
 async function recordOwnProductDelivery(
@@ -304,6 +382,7 @@ async function resolveVendorId(
       return byKey.id;
     }
   }
+
   if (seller.sellerName) {
     const byName = await db.vendor.findFirst({
       where: { name: { equals: seller.sellerName, mode: "insensitive" } },
@@ -322,9 +401,11 @@ async function resolveVendorId(
     }
   }
 
+  if (!key) return null;
+
   const created = await db.vendor.create({
     data: {
-      name: seller.sellerName ?? key ?? "Vendor",
+      name: seller.sellerName && seller.sellerName !== key ? seller.sellerName : `Seller ${key}`,
       webkulSellerId: key,
       externalKey: key,
       vatRegistered: false,
@@ -438,7 +519,12 @@ function settlementAmountIsFrozen(line: { status: string; stripeTransferId: stri
   return line.status === "transferred" || line.status === "manual_paid" || Boolean(line.stripeTransferId);
 }
 
-function recalculateStoredLine(line: StoredLine, payload: RulePayload, now: Date) {
+function recalculateStoredLine(
+  line: StoredLine,
+  payload: RulePayload,
+  now: Date,
+  alloc?: { deliveryAllocated: number; deliverySource: DeliverySource; needsReview: boolean },
+) {
   const resolved = roundMoney(
     line.adjustments
       .filter((item) => item.status === "resolved" && item.orderLineId === line.id)
@@ -449,7 +535,7 @@ function recalculateStoredLine(line: StoredLine, payload: RulePayload, now: Date
 
   // Delivery: prefer Shopify line property; fall back to vendor's default if set.
   const shopifyDelivery = rawLine
-    ? parseDeliveryAllowance(rawLine)
+    ? parseDeliveryAllowance(rawLine, { propertyNames: payload.deliveryPropertyNames })
     : { amount: Number(line.deliveryAllowance), allocation: line.deliveryAllocation as DeliveryAllocation, source: "default" as const };
   const vendorDefaultDelivery = line.vendor?.defaultDeliveryAllowance != null
     ? Number(line.vendor.defaultDeliveryAllowance)
@@ -460,6 +546,12 @@ function recalculateStoredLine(line: StoredLine, payload: RulePayload, now: Date
       : vendorDefaultDelivery != null && vendorDefaultDelivery > 0
         ? { amount: roundMoney(vendorDefaultDelivery), allocation: "vendor" as DeliveryAllocation, source: "property" as const }
         : shopifyDelivery;
+
+  const effectiveAlloc = alloc ?? {
+    deliveryAllocated: Number(line.deliveryAllocated ?? line.deliveryAllowance ?? 0),
+    deliverySource: ((line.deliverySource as DeliverySource) || (Number(line.deliveryAllowance) > 0 ? "allowance" : "none")),
+    needsReview: Boolean(line.needsReview),
+  };
 
   const vatRegistered = Boolean(line.vendor?.vatRegistered);
   // Use vendor vatRate if configured; fall back to stored taxAmount.
@@ -483,6 +575,9 @@ function recalculateStoredLine(line: StoredLine, payload: RulePayload, now: Date
     resolvedAdjustment: resolved,
     deliveryAllowance: delivery.amount,
     deliveryAllocation: delivery.allocation,
+    deliveryAllocated: effectiveAlloc.deliveryAllocated,
+    deliverySource: effectiveAlloc.deliverySource,
+    needsReview: effectiveAlloc.needsReview,
   });
   const financialStatus = raw.financial_status ?? line.order.financialStatus;
   const qualification = qualifyLine({
@@ -496,8 +591,69 @@ function recalculateStoredLine(line: StoredLine, payload: RulePayload, now: Date
     now,
     cancelled: Boolean(raw.cancelled_at) || financialStatus === "voided",
     financialStatus,
+    needsReview: effectiveAlloc.needsReview,
   });
   return { money, qualification };
+}
+
+function computeOrderAllocations(orderLines: StoredLine[], payload: RulePayload) {
+  if (orderLines.length === 0) return new Map<string, { deliveryAllocated: number; deliverySource: DeliverySource; needsReview: boolean }>();
+  const sample = orderLines[0];
+  const raw = sample.order.rawJson as unknown as ShopifyOrder;
+  const shippingTotal = moneyOf(sample.order.shippingTotal);
+  const effectiveShippingLines =
+    (raw.shipping_lines ?? []).length > 0
+      ? (raw.shipping_lines ?? []).map((s) => ({
+          price: Number(s.price ?? 0),
+          title: s.title,
+          code: s.code,
+        }))
+      : shippingTotal > 0
+        ? [{ price: shippingTotal, title: "Standard Delivery", code: "shipping" }]
+        : [];
+
+  const knownVendors = orderLines
+    .map((l) => l.vendor)
+    .filter((v): v is NonNullable<typeof v> => Boolean(v))
+    .map((v) => ({
+      id: v.id,
+      name: v.name,
+      webkulSellerId: v.webkulSellerId,
+      externalKey: v.externalKey,
+      deliveryModeOverride: v.deliveryModeOverride,
+    }));
+
+  const orderLinesForDelivery = orderLines.map((l) => {
+    const rawLine = (raw.line_items ?? []).find((item) => String(item.id) === l.shopifyLineId);
+    const deliverySig = rawLine
+      ? parseDeliveryAllowance(rawLine, { propertyNames: payload.deliveryPropertyNames })
+      : null;
+    const allowance =
+      deliverySig?.source === "property"
+        ? deliverySig.amount
+        : l.vendor?.defaultDeliveryAllowance != null && Number(l.vendor.defaultDeliveryAllowance) > 0
+          ? roundMoney(Number(l.vendor.defaultDeliveryAllowance))
+          : moneyOf(l.deliveryAllowance);
+    return {
+      shopifyLineId: l.shopifyLineId,
+      vendorId: l.vendorId,
+      vendorName: l.vendor?.name,
+      webkulSellerId: l.vendor?.webkulSellerId,
+      isPlatformOwn: l.isPlatformOwn,
+      gross: moneyOf(l.gross),
+      discount: moneyOf(l.discount),
+      quantity: l.quantity,
+      deliveryAllowance: allowance,
+      deliveryModeOverride: l.vendor?.deliveryModeOverride,
+    };
+  });
+
+  const allocations = allocateOrderDelivery(orderLinesForDelivery, effectiveShippingLines, {
+    vendors: knownVendors,
+    deliverySourcePriority: payload.deliverySourcePriority,
+    brandShippingSplit: payload.brandShippingSplit,
+  });
+  return new Map(allocations.map((a) => [a.shopifyLineId, a]));
 }
 
 export async function refreshLineQualification(
@@ -513,26 +669,41 @@ export async function refreshLineQualification(
     include: { adjustments: true, vendor: true, order: true, settlementLine: true },
   });
 
+  const orderGroups = new Map<string, StoredLine[]>();
   for (const line of lines) {
-    if (line.status === "packed") continue;
-    const { money, qualification } = recalculateStoredLine(line, payload, now);
-    await db.orderLine.update({
-      where: { id: line.id },
-      data: {
-        productNet: dec(money.productNetExVat),
-        vendorVat: dec(money.vendorVat),
-        commissionBase: dec(money.commissionBase),
-        commissionAmount: dec(money.commissionAmount),
-        vendorNet: dec(money.vendorNet),
-        deliveryAllowance: dec(money.deliveryAllowance),
-        deliveryAllocation: money.deliveryAllocation,
-        returnWindowEndsAt: line.fulfilledAt
-          ? returnWindowEndsAt(line.fulfilledAt, payload.returnWindowDays)
-          : line.returnWindowEndsAt,
-        status: qualification.status,
-        blockReason: qualification.qualified ? null : qualification.reason,
-      },
-    });
+    const list = orderGroups.get(line.shopifyOrderId) ?? [];
+    list.push(line);
+    orderGroups.set(line.shopifyOrderId, list);
+  }
+
+  for (const [, orderLines] of orderGroups) {
+    const allocMap = computeOrderAllocations(orderLines, payload);
+
+    for (const line of orderLines) {
+      if (line.status === "packed") continue;
+      const alloc = allocMap.get(line.shopifyLineId);
+      const { money, qualification } = recalculateStoredLine(line, payload, now, alloc);
+      await db.orderLine.update({
+        where: { id: line.id },
+        data: {
+          productNet: dec(money.productNetExVat),
+          vendorVat: dec(money.vendorVat),
+          commissionBase: dec(money.commissionBase),
+          commissionAmount: dec(money.commissionAmount),
+          vendorNet: dec(money.vendorNet),
+          deliveryAllowance: dec(money.deliveryAllowance),
+          deliveryAllocation: money.deliveryAllocation,
+          deliveryAllocated: dec(money.deliveryAllocated),
+          deliverySource: money.deliverySource,
+          needsReview: money.needsReview,
+          returnWindowEndsAt: line.fulfilledAt
+            ? returnWindowEndsAt(line.fulfilledAt, payload.returnWindowDays)
+            : line.returnWindowEndsAt,
+          status: qualification.status,
+          blockReason: qualification.qualified ? null : qualification.reason,
+        },
+      });
+    }
   }
 }
 
@@ -565,47 +736,62 @@ export async function requalifyLines(
   const transferredUnchanged: RequalifyTransferredNote[] = [];
   let updated = 0;
 
+  const orderGroups = new Map<string, StoredLine[]>();
   for (const line of lines) {
-    const { money, qualification } = recalculateStoredLine(line, payload, now);
-    const frozen = settlementAmountIsFrozen(line.settlementLine);
-    const previousNet = moneyOf(line.vendorNet);
-    const ruleNet = money.vendorNet;
-    const settlementPaidSum = line.settlementLine ? moneyOf(line.settlementLine.vendorNetSum) : previousNet;
-    const keepPacked = line.status === "packed" || frozen;
+    const list = orderGroups.get(line.shopifyOrderId) ?? [];
+    list.push(line);
+    orderGroups.set(line.shopifyOrderId, list);
+  }
 
-    await db.orderLine.update({
-      where: { id: line.id },
-      data: {
-        productNet: dec(money.productNetExVat),
-        vendorVat: dec(money.vendorVat),
-        commissionBase: dec(money.commissionBase),
-        commissionAmount: dec(money.commissionAmount),
-        vendorNet: dec(ruleNet),
-        deliveryAllowance: dec(money.deliveryAllowance),
-        deliveryAllocation: money.deliveryAllocation,
-        returnWindowEndsAt: line.fulfilledAt
-          ? returnWindowEndsAt(line.fulfilledAt, payload.returnWindowDays)
-          : line.returnWindowEndsAt,
-        status: keepPacked ? "packed" : qualification.status,
-        blockReason: keepPacked ? null : qualification.qualified ? null : qualification.reason,
-      },
-    });
+  for (const [, orderLines] of orderGroups) {
+    const allocMap = computeOrderAllocations(orderLines, payload);
 
-    if (Math.abs(previousNet - ruleNet) > 0.001) updated += 1;
+    for (const line of orderLines) {
+      const alloc = allocMap.get(line.shopifyLineId);
+      const { money, qualification } = recalculateStoredLine(line, payload, now, alloc);
+      const frozen = settlementAmountIsFrozen(line.settlementLine);
+      const previousNet = moneyOf(line.vendorNet);
+      const ruleNet = money.vendorNet;
+      const settlementPaidSum = line.settlementLine ? moneyOf(line.settlementLine.vendorNetSum) : previousNet;
+      const keepPacked = line.status === "packed" || frozen;
 
-    if (frozen && Math.abs(previousNet - ruleNet) > 0.001) {
-      const note: RequalifyTransferredNote = {
-        shopifyOrderId: line.shopifyOrderId,
-        shopifyLineId: line.shopifyLineId,
-        title: line.title,
-        paidNet: previousNet,
-        ruleNet,
-        delta: roundMoney(ruleNet - previousNet),
-        stripeTransferId: line.settlementLine?.stripeTransferId ?? null,
-        settlementPaidSum,
-      };
-      transferredUnchanged.push(note);
-      await recordAudit(db, "line.requalify.transferred_unchanged", actorEmail, note);
+      await db.orderLine.update({
+        where: { id: line.id },
+        data: {
+          productNet: dec(money.productNetExVat),
+          vendorVat: dec(money.vendorVat),
+          commissionBase: dec(money.commissionBase),
+          commissionAmount: dec(money.commissionAmount),
+          vendorNet: dec(ruleNet),
+          deliveryAllowance: dec(money.deliveryAllowance),
+          deliveryAllocation: money.deliveryAllocation,
+          deliveryAllocated: dec(money.deliveryAllocated),
+          deliverySource: money.deliverySource,
+          needsReview: money.needsReview,
+          returnWindowEndsAt: line.fulfilledAt
+            ? returnWindowEndsAt(line.fulfilledAt, payload.returnWindowDays)
+            : line.returnWindowEndsAt,
+          status: keepPacked ? "packed" : qualification.status,
+          blockReason: keepPacked ? null : qualification.qualified ? null : qualification.reason,
+        },
+      });
+
+      if (Math.abs(previousNet - ruleNet) > 0.001) updated += 1;
+
+      if (frozen && Math.abs(previousNet - ruleNet) > 0.001) {
+        const note: RequalifyTransferredNote = {
+          shopifyOrderId: line.shopifyOrderId,
+          shopifyLineId: line.shopifyLineId,
+          title: line.title,
+          paidNet: previousNet,
+          ruleNet,
+          delta: roundMoney(ruleNet - previousNet),
+          stripeTransferId: line.settlementLine?.stripeTransferId ?? null,
+          settlementPaidSum,
+        };
+        transferredUnchanged.push(note);
+        await recordAudit(db, "line.requalify.transferred_unchanged", actorEmail, note);
+      }
     }
   }
 
@@ -615,6 +801,8 @@ export async function requalifyLines(
   });
   for (const settlement of settlements) {
     if (settlement.orderLines.length === 0) continue;
+    const sources = new Set(settlement.orderLines.filter((l) => moneyOf(l.deliveryAllocated) > 0).map((l) => l.deliverySource));
+    const deliverySource = sources.size === 1 ? [...sources][0] : sources.size > 1 ? "allowance" : "none";
     await db.settlementLine.update({
       where: { id: settlement.id },
       data: {
@@ -622,6 +810,9 @@ export async function requalifyLines(
         commissionSum: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.commissionAmount), 0)),
         vendorNetSum: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.vendorNet), 0)),
         shippingSum: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.shippingAmount), 0)),
+        deliveryAllocated: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.deliveryAllocated), 0)),
+        deliverySource,
+        needsReview: settlement.orderLines.some((l) => l.needsReview),
         orderLineCount: settlement.orderLines.length,
       },
     });
