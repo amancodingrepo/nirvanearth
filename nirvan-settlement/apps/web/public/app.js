@@ -5,6 +5,24 @@ const money = new Intl.NumberFormat("en-AE", { style: "currency", currency: "AED
 const aed = (value) => money.format(Number(value || 0));
 const round2 = (value) => Math.round((Number(value) || 0) * 100) / 100;
 
+function lineCalc(line) {
+  const listing = round2(Number(line.gross || 0) - Number(line.discount || 0));
+  const base = round2(Number(line.commissionBase || 0));
+  const fee = round2(Number(line.commissionAmount || 0));
+  const delivery = round2(line.deliveryAllocated != null ? Number(line.deliveryAllocated) : Number(line.deliveryAllowance || 0));
+  const net = round2(Number(line.vendorNet || 0));
+  const rawVat = round2(Number(line.vendorVat || 0));
+  const impliedVat = round2(net - (base - fee + delivery));
+  const vat = rawVat > 0 ? rawVat : (impliedVat > 0 && line.vatRegistered ? impliedVat : 0);
+  return { listing, vat, delivery, base, fee, net };
+}
+
+function calcSentence(line) {
+  const calc = lineCalc(line);
+  if (line.isPlatformOwn) return `Listing ${aed(calc.listing)} stays with Nirvan Earth.`;
+  return `${aed(calc.listing)} listing − ${aed(calc.vat)} VAT − ${aed(calc.delivery)} delivery = ${aed(calc.base)} base. ${aed(calc.base)} − ${aed(calc.fee)} fee + ${aed(calc.delivery)} delivery + ${aed(calc.vat)} VAT = ${aed(calc.net)}.`;
+}
+
 const ICONS = {
   home: '<svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M3 9.2 10 3l7 6.2V17a1 1 0 0 1-1 1h-4.2v-4.6H8.2V18H4a1 1 0 0 1-1-1V9.2Z" stroke="currentColor" stroke-width="1.4"/></svg>',
   orders: '<svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M6 8h8M6 11.5h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
@@ -178,8 +196,18 @@ function payoutFor(yearMonth) {
   };
 }
 
+const SESSION_KEY = "nirvan.session";
+
+function authHeaders(headers) {
+  const token = sessionStorage.getItem(SESSION_KEY);
+  if (token && !headers.authorization && !headers.Authorization) {
+    headers.authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
 async function api(path, options = {}) {
-  const headers = { ...(options.headers || {}) };
+  const headers = authHeaders({ ...(options.headers || {}) });
   let body = undefined;
   if (options.body !== undefined) {
     headers["content-type"] = headers["content-type"] || "application/json";
@@ -394,10 +422,11 @@ function loginView(error = "") {
     event.preventDefault();
     const form = event.currentTarget;
     try {
-      await api("/api/auth/login", {
+      const session = await api("/api/auth/login", {
         method: "POST",
         body: { email: form.email.value, password: form.password.value },
       });
+      if (session.token) sessionStorage.setItem(SESSION_KEY, session.token);
       location.hash = "#/";
       await render();
     } catch (err) {
@@ -424,6 +453,7 @@ function bindChrome() {
   const logout = document.querySelector("#logout");
   if (!logout) return;
   logout.addEventListener("click", async () => {
+    sessionStorage.removeItem(SESSION_KEY);
     await api("/api/auth/logout", { method: "POST" });
     loginView();
   });
@@ -569,8 +599,8 @@ async function renderHome(me) {
       ? item.lines.reduce((sum, l) => sum + Number(l.commissionAmount || 0), 0)
       : (item.packLine ? Number(item.packLine.commissionSum || 0) : 0);
     const delivery = item.lines.length > 0
-      ? item.lines.reduce((sum, l) => sum + Number(l.deliveryAllowance || 0), 0)
-      : (item.packLine ? Number(item.packLine.shippingSum || 0) : 0);
+      ? item.lines.reduce((sum, l) => sum + lineCalc(l).delivery, 0)
+      : (item.packLine ? Number(item.packLine.deliveryAllocated != null ? item.packLine.deliveryAllocated : (item.packLine.shippingSum || 0)) : 0);
     const net = item.lines.length > 0
       ? item.lines.reduce((sum, l) => sum + Number(l.vendorNet || 0), 0)
       : (item.packLine ? Number(item.packLine.vendorNetSum || 0) : 0);
@@ -697,7 +727,7 @@ async function renderHome(me) {
             ${vendorRows.length > 0 ? vendorRows.map((r) => `
               <tr>
                 <td class="wrap">
-                  <strong>${esc(r.vendorName)}</strong>
+                  <a class="rowlink" href="#/settlements?view=vendors&month=${encodeURIComponent(month)}&vendor=${encodeURIComponent(r.vendorName)}">${esc(r.vendorName)}</a>
                   <div style="margin-top:2px;">
                     ${r.vatRegistered ? badge("vat") : `<span class="badge">No VAT</span>`}
                     ${badge(r.payoutMethod === "manual_bank" ? "manual_bank" : "stripe_connect")}
@@ -730,9 +760,10 @@ async function renderHome(me) {
                         <thead>
                           <tr>
                             <th>Order #</th>
-                            <th>Item Title</th>
+                            <th>Item and calculation</th>
                             <th>Paid Date</th>
-                            <th class="num">Base Price</th>
+                            <th class="num">Listing</th>
+                            <th class="num">Base</th>
                             <th class="num">20% Fee (-)</th>
                             <th class="num">Delivery (+)</th>
                             <th class="num">VAT (+)</th>
@@ -742,23 +773,18 @@ async function renderHome(me) {
                         </thead>
                         <tbody>
                           ${r.lines.map((ol) => {
-                            const olBase = Number(ol.commissionBase || 0);
-                            const olComm = Number(ol.commissionAmount || 0);
-                            const olDeliv = Number(ol.deliveryAllowance || 0);
-                            const olNet = Number(ol.vendorNet || 0);
-                            const rawOlVat = Number(ol.vendorVat || 0);
-                            const impliedOlVat = round2(olNet - (olBase - olComm + olDeliv));
-                            const olVat = rawOlVat > 0 ? rawOlVat : (impliedOlVat > 0 && (ol.vatRegistered || r.vatRegistered) ? impliedOlVat : 0);
+                            const calc = lineCalc(ol);
                             return `
                               <tr>
                                 <td><strong>${esc(ol.orderNumber || ol.shopifyOrderId)}</strong></td>
-                                <td>${esc(ol.title)} ${ol.quantity > 1 ? `<span class="muted">× ${ol.quantity}</span>` : ""}</td>
+                                <td class="wrap">${esc(ol.title)} ${ol.quantity > 1 ? `<span class="muted">× ${ol.quantity}</span>` : ""}<div class="muted">${esc(calcSentence(ol))}</div></td>
                                 <td>${when(ol.paidAt)}</td>
-                                <td class="num">${aed(olBase)}</td>
-                                <td class="num" style="color:var(--critical)">- ${aed(olComm)}</td>
-                                <td class="num" style="color:var(--info)">+ ${aed(olDeliv)}</td>
-                                <td class="num" style="color:var(--info)">+ ${aed(olVat)}</td>
-                                <td class="num" style="font-weight:700;color:var(--success)">= ${aed(olNet)}</td>
+                                <td class="num">${aed(calc.listing)}</td>
+                                <td class="num">${aed(calc.base)}</td>
+                                <td class="num" style="color:var(--critical)">- ${aed(calc.fee)}</td>
+                                <td class="num" style="color:var(--info)">+ ${aed(calc.delivery)}</td>
+                                <td class="num" style="color:var(--info)">+ ${aed(calc.vat)}</td>
+                                <td class="num" style="font-weight:700;color:var(--success)">= ${aed(calc.net)}</td>
                                 <td>${badge(ol.status)}</td>
                               </tr>
                             `;
@@ -938,8 +964,8 @@ async function renderSettlements(me) {
         ? item.lines.reduce((sum, l) => sum + Number(l.commissionAmount || 0), 0)
         : (item.packLine ? Number(item.packLine.commissionSum || 0) : 0);
       const delivery = item.lines.length > 0
-        ? item.lines.reduce((sum, l) => sum + Number(l.deliveryAllowance || 0), 0)
-        : (item.packLine ? Number(item.packLine.shippingSum || 0) : 0);
+        ? item.lines.reduce((sum, l) => sum + lineCalc(l).delivery, 0)
+        : (item.packLine ? Number(item.packLine.deliveryAllocated != null ? item.packLine.deliveryAllocated : (item.packLine.shippingSum || 0)) : 0);
       const net = item.lines.length > 0
         ? item.lines.reduce((sum, l) => sum + Number(l.vendorNet || 0), 0)
         : (item.packLine ? Number(item.packLine.vendorNetSum || 0) : 0);
@@ -1101,7 +1127,7 @@ async function renderSettlements(me) {
                 <tr data-row-vendor="${esc(r.vendorName.toLowerCase())}">
                   ${selectedMonth === "all" ? `<td><strong>${esc(shortMonth(r.month))}</strong></td>` : ""}
                   <td class="wrap">
-                    <strong>${esc(r.vendorName)}</strong>
+                    <a class="rowlink" href="#/settlements?view=vendors&month=${encodeURIComponent(r.month)}&vendor=${encodeURIComponent(r.vendorName)}">${esc(r.vendorName)}</a>
                     <div style="margin-top:2px;">
                       ${r.vatRegistered ? badge("vat") : `<span class="badge">No VAT</span>`}
                     </div>
@@ -1116,14 +1142,14 @@ async function renderSettlements(me) {
                   <td>${badge(r.status)}</td>
                   <td>
                     <div style="display:flex;align-items:center;gap:6px;">
-                      <button class="ghost" type="button" data-toggle-settle-orders="${esc(r.month + '-' + r.vendorId)}" data-count="${r.count}" aria-expanded="false" style="font-size:12px;">
-                        View Orders (${r.count}) ▾
+                      <button class="ghost" type="button" data-toggle-settle-orders="${esc(r.month + '-' + r.vendorId)}" data-count="${r.count}" aria-expanded="${vendorParam && r.vendorName.toLowerCase() === vendorParam ? "true" : "false"}" style="font-size:12px;">
+                        ${vendorParam && r.vendorName.toLowerCase() === vendorParam ? `Hide Orders (${r.count}) ▴` : `View Orders (${r.count}) ▾`}
                       </button>
                       ${r.packId ? `<a class="ghost" href="#/settlements/${esc(r.packId)}" style="font-size:12px;">Pack →</a>` : ""}
                     </div>
                   </td>
                 </tr>
-                <tr class="vendor-orders-row" data-settle-orders="${esc(r.month + '-' + r.vendorId)}" hidden>
+                <tr class="vendor-orders-row" data-settle-orders="${esc(r.month + '-' + r.vendorId)}" ${vendorParam && r.vendorName.toLowerCase() === vendorParam ? "" : "hidden"}>
                   <td colspan="${selectedMonth === "all" ? "11" : "10"}">
                     <div style="padding:6px 8px;">
                       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
@@ -1137,9 +1163,10 @@ async function renderSettlements(me) {
                           <thead>
                             <tr>
                               <th>Order #</th>
-                              <th>Item Title</th>
+                              <th>Item and calculation</th>
                               <th>Paid Date</th>
-                              <th class="num">Base Price</th>
+                              <th class="num">Listing</th>
+                              <th class="num">Base</th>
                               <th class="num">20% Fee (-)</th>
                               <th class="num">Delivery (+)</th>
                               <th class="num">VAT (+)</th>
@@ -1149,23 +1176,18 @@ async function renderSettlements(me) {
                           </thead>
                           <tbody>
                             ${r.lines.map((ol) => {
-                              const olBase = Number(ol.commissionBase || 0);
-                              const olComm = Number(ol.commissionAmount || 0);
-                              const olDeliv = Number(ol.deliveryAllowance || 0);
-                              const olNet = Number(ol.vendorNet || 0);
-                              const rawOlVat = Number(ol.vendorVat || 0);
-                              const impliedOlVat = round2(olNet - (olBase - olComm + olDeliv));
-                              const olVat = rawOlVat > 0 ? rawOlVat : (impliedOlVat > 0 && (ol.vatRegistered || r.vatRegistered) ? impliedOlVat : 0);
+                              const calc = lineCalc(ol);
                               return `
                                 <tr>
                                   <td><strong>${esc(ol.orderNumber || ol.shopifyOrderId)}</strong></td>
-                                  <td>${esc(ol.title)} ${ol.quantity > 1 ? `<span class="muted">× ${ol.quantity}</span>` : ""}</td>
+                                  <td class="wrap">${esc(ol.title)} ${ol.quantity > 1 ? `<span class="muted">× ${ol.quantity}</span>` : ""}<div class="muted">${esc(calcSentence(ol))}</div></td>
                                   <td>${when(ol.paidAt)}</td>
-                                  <td class="num">${aed(olBase)}</td>
-                                  <td class="num" style="color:var(--critical)">- ${aed(olComm)}</td>
-                                  <td class="num" style="color:var(--info)">+ ${aed(olDeliv)}</td>
-                                  <td class="num" style="color:var(--info)">+ ${aed(olVat)}</td>
-                                  <td class="num" style="font-weight:700;color:var(--success)">= ${aed(olNet)}</td>
+                                  <td class="num">${aed(calc.listing)}</td>
+                                  <td class="num">${aed(calc.base)}</td>
+                                  <td class="num" style="color:var(--critical)">- ${aed(calc.fee)}</td>
+                                  <td class="num" style="color:var(--info)">+ ${aed(calc.delivery)}</td>
+                                  <td class="num" style="color:var(--info)">+ ${aed(calc.vat)}</td>
+                                  <td class="num" style="font-weight:700;color:var(--success)">= ${aed(calc.net)}</td>
                                   <td>${badge(ol.status)}</td>
                                 </tr>
                               `;
@@ -1489,13 +1511,18 @@ function orderPairs(lines) {
       <tr data-line="${esc(line.id)}" data-payable="${flags.payable}" data-held="${flags.held}" data-own="${flags.own}" data-month="${esc(dubaiMonth(line.paidAt))}" data-vendor="${esc(line.isPlatformOwn ? "Nirvan Earth" : (line.vendorName || ""))}" data-search="${esc(search)}">
         <td><button class="ghost" type="button" data-toggle="${esc(line.id)}" aria-expanded="false">Details ▾</button></td>
         <td><strong>${esc(line.orderNumber || line.shopifyOrderId)}</strong></td>
-        <td class="wrap">${esc(line.title)} ${line.quantity > 1 ? `<span class="muted">× ${line.quantity}</span>` : ""}</td>
-        <td>${line.isPlatformOwn ? "🎁 Nirvan Earth" : `<strong>${esc(line.vendorName || "—")}</strong>`}</td>
+        <td class="wrap">${esc(line.title)} ${line.quantity > 1 ? `<span class="muted">× ${line.quantity}</span>` : ""}<div class="muted">${esc(calcSentence(line))}</div></td>
+        <td>${line.isPlatformOwn ? "🎁 Nirvan Earth" : `<a class="rowlink" href="#/settlements?view=vendors&month=${encodeURIComponent(dubaiMonth(line.paidAt))}&vendor=${encodeURIComponent(line.vendorName || "")}">${esc(line.vendorName || "—")}</a>`}</td>
+        <td class="num">${line.isPlatformOwn ? "—" : aed(lineCalc(line).listing)}</td>
+        <td class="num">${line.isPlatformOwn ? "—" : aed(lineCalc(line).base)}</td>
+        <td class="num">${line.isPlatformOwn ? "—" : aed(lineCalc(line).fee)}</td>
+        <td class="num">${line.isPlatformOwn ? "—" : aed(lineCalc(line).delivery)}</td>
+        <td class="num">${line.isPlatformOwn ? "—" : aed(lineCalc(line).vat)}</td>
         <td class="num" style="font-weight:700;color:var(--success);font-size:14px;">${line.isPlatformOwn ? "—" : aed(line.vendorNet)}</td>
         <td>${badge(line.status)}${needsReview ? ` <span class="badge warning" style="margin-left:4px;">Needs Review</span>` : ""}${line.isPlatformOwn ? ` ${badge("own")}` : ""}</td>
       </tr>
       <tr class="detail" data-detail="${esc(line.id)}" hidden>
-        <td colspan="6">
+        <td colspan="11">
           <div class="receipt-card">
             <div class="receipt-head">
               <div>
@@ -1624,10 +1651,10 @@ async function renderOrders(me) {
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th></th><th>Order</th><th>Product</th><th>Vendor</th><th class="num">Paid to vendor</th><th>Status</th></tr></thead>
+          <thead><tr><th></th><th>Order</th><th>Product</th><th>Vendor</th><th class="num">Listing</th><th class="num">Base</th><th class="num">Fee</th><th class="num">Delivery</th><th class="num">VAT</th><th class="num">Payout</th><th>Status</th></tr></thead>
           <tbody id="order-rows">
-            ${orderPairs(lines) || `<tr data-static="empty"><td colspan="6"><div class="empty">No orders yet. They appear after Shopify sends a paid order.</div></td></tr>`}
-            <tr id="filter-empty" hidden><td colspan="6"><div class="empty">Nothing matches this month, vendor, or search.</div></tr>
+            ${orderPairs(lines) || `<tr data-static="empty"><td colspan="11"><div class="empty">No orders yet. They appear after Shopify sends a paid order.</div></td></tr>`}
+            <tr id="filter-empty" hidden><td colspan="11"><div class="empty">Nothing matches this month, vendor, or search.</div></tr>
           </tbody>
         </table>
       </div>

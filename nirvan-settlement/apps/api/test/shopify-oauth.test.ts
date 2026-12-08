@@ -190,6 +190,62 @@ test("Shopify OAuth - /shopify/auth and /shopify/callback HTTP flow", async () =
   }
 });
 
+test("embedded Shopify login keeps a bearer session when the cookie is dropped", async () => {
+  const config = loadConfig({
+    ...process.env,
+    DATABASE_URL: process.env.DATABASE_URL || "postgresql://mock",
+    APP_URL: "https://nirvanearth-production.up.railway.app",
+    ADMIN_PASSWORD: "nirvan-test-only",
+    APPROVER_EMAILS: "admin@nirvanearth.com",
+    SESSION_SECRET: "test-secret",
+    SHOPIFY_SHOP: "t91jg6-qq.myshopify.com",
+    STRIPE_SECRET_KEY: "",
+  });
+  const app = await buildApp({
+    config,
+    db: {
+      $queryRaw: async () => [{ 1: 1 }],
+      adminUser: { findUnique: async () => ({ email: "admin@nirvanearth.com" }) },
+    } as any,
+    gateway: {
+      mode: "simulated",
+      createTransfer: async () => ({ id: "m" }),
+      availableAed: async () => null,
+    },
+  });
+
+  const login = await app.inject({
+    method: "POST",
+    url: "/api/auth/login",
+    payload: { email: "admin@nirvanearth.com", password: "nirvan-test-only" },
+  });
+  assert.equal(login.statusCode, 200);
+  const body = login.json();
+  assert.equal(typeof body.token, "string");
+  const setCookie = String(login.headers["set-cookie"]);
+  assert.match(setCookie, /SameSite=None/i);
+  assert.match(setCookie, /Secure/i);
+  assert.match(setCookie, /Partitioned/i);
+
+  const me = await app.inject({
+    method: "GET",
+    url: "/api/auth/me",
+    headers: { authorization: `Bearer ${body.token}` },
+  });
+  assert.equal(me.statusCode, 200);
+  assert.equal(me.json().email, "admin@nirvanearth.com");
+
+  const missing = await app.inject({ method: "GET", url: "/api/auth/me" });
+  assert.equal(missing.statusCode, 401);
+
+  const home = await app.inject({ method: "GET", url: "/" });
+  assert.match(
+    String(home.headers["content-security-policy"]),
+    /frame-ancestors https:\/\/admin\.shopify\.com https:\/\/\*\.myshopify\.com https:\/\/t91jg6-qq\.myshopify\.com/,
+  );
+  await app.close();
+});
+
 test("Shopify API client - fetchPaidOrders uses stored token in header", async () => {
   const config = loadConfig({
     ...process.env,

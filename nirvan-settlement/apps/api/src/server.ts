@@ -5,7 +5,7 @@ import cookie from "@fastify/cookie";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import type { PrismaClient } from "@prisma/client";
-import { actorFromRequest, passwordsMatch, setSessionCookie } from "./auth.ts";
+import { actorFromRequest, clearSessionCookie, passwordsMatch, sessionCookieOptions, setSessionCookie } from "./auth.ts";
 import type { AppConfig } from "./config.ts";
 import { HttpError } from "./config.ts";
 import { enrichLines, ingestShopifyOrder, qualifyAll, requalifyLines } from "./ingest.ts";
@@ -50,6 +50,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const mailer = deps.mailer ?? createMailer(config);
   const app = Fastify({ logger: false });
   await app.register(cookie);
+
+  app.addHook("onRequest", async (_request, reply) => {
+    const shop = config.shopifyShop.toLowerCase().trim();
+    reply.header(
+      "Content-Security-Policy",
+      `frame-ancestors https://admin.shopify.com https://*.myshopify.com https://${shop}`,
+    );
+  });
 
   app.addContentTypeParser("application/json", { parseAs: "string" }, (request, body, done) => {
     const raw = typeof body === "string" ? body : body.toString("utf8");
@@ -160,9 +168,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     }
     const state = randomBytes(16).toString("hex");
     reply.setCookie("shopify_oauth_state", state, {
-      path: "/",
-      httpOnly: true,
-      sameSite: "lax",
+      ...sessionCookieOptions(config),
       maxAge: 600,
     });
     const redirectUri = `${config.appUrl.replace(/\/+$/, "")}/shopify/callback`;
@@ -219,7 +225,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       },
     });
 
-    reply.clearCookie("shopify_oauth_state", { path: "/" });
+    reply.clearCookie("shopify_oauth_state", sessionCookieOptions(config));
     return reply.redirect("/?shopify=connected");
   };
 
@@ -233,12 +239,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (!admin || !config.approverEmails.includes(email) || !passwordsMatch(body.password ?? "", config.adminPassword)) {
       throw new HttpError(401, "Email or password is wrong.");
     }
-    setSessionCookie(reply, config, email);
-    return { email };
+    const token = setSessionCookie(reply, config, email);
+    return { email, token };
   });
 
   app.post("/api/auth/logout", async (_request, reply) => {
-    reply.clearCookie("session", { path: "/" });
+    clearSessionCookie(reply, config);
     return { ok: true };
   });
 

@@ -35,21 +35,44 @@ export function passwordsMatch(input: string, expected: string): boolean {
   return timingSafeEqual(left, right);
 }
 
+export function sessionCookieOptions(config: AppConfig): {
+  httpOnly: true;
+  path: string;
+  sameSite: "lax" | "none";
+  secure?: boolean;
+  partitioned?: boolean;
+} {
+  // Shopify Admin embeds the app. A Lax cookie is dropped in that third-party frame.
+  if (!config.appUrl.startsWith("https://")) {
+    return { httpOnly: true, path: "/", sameSite: "lax" };
+  }
+  return { httpOnly: true, path: "/", sameSite: "none", secure: true, partitioned: true };
+}
+
+function bearerToken(request: FastifyRequest): string | undefined {
+  const header = request.headers.authorization;
+  if (typeof header !== "string") return undefined;
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
+  return match?.[1];
+}
+
 export function actorFromRequest(request: FastifyRequest, config: AppConfig): string {
   const headerEmail = request.headers["x-actor-email"];
   if (typeof headerEmail === "string" && config.nodeEnv === "test") {
     return headerEmail.toLowerCase();
   }
-  const token = request.cookies?.session;
+  const token = bearerToken(request) ?? request.cookies?.session;
   const session = readSession(token, config.sessionSecret);
   if (!session) throw new HttpError(401, "Sign in required.");
   return session.email.toLowerCase();
 }
 
-export function setSessionCookie(reply: FastifyReply, config: AppConfig, email: string): void {
-  reply.setCookie("session", signSession(email, config.sessionSecret), {
-    httpOnly: true,
-    sameSite: "lax",
-    path: "/",
-  });
+export function setSessionCookie(reply: FastifyReply, config: AppConfig, email: string): string {
+  const token = signSession(email, config.sessionSecret);
+  reply.setCookie("session", token, sessionCookieOptions(config));
+  return token;
+}
+
+export function clearSessionCookie(reply: FastifyReply, config: AppConfig): void {
+  reply.clearCookie("session", sessionCookieOptions(config));
 }
