@@ -518,6 +518,14 @@ async function renderHome(me) {
       text: "Held products are not included in the amount you pay.",
     });
   }
+  const testReturn = (lines || []).find((line) => String(line.shopifyOrderId) === "9005");
+  if (testReturn) {
+    attention.push({
+      href: "#/orders?view=held&q=9005",
+      title: "Test return is on Orders",
+      text: `${testReturn.orderNumber || "#9005"}, ${testReturn.title}. Open Details to see the Shopify refund and the vendor payout left.`,
+    });
+  }
   const previous = shiftMonth(dubaiMonth(), -1);
   const previousPack = packs.find((item) => item.yearMonth === previous);
   if (month === dubaiMonth() && previousPack && previousPack.status !== "closed") {
@@ -1617,6 +1625,7 @@ async function renderOrders(me) {
   const view = route().query.get("view") || "all";
   const month = route().query.get("month") || "";
   const vendorParam = route().query.get("vendor") || "";
+  const search = route().query.get("q") || "";
   const months = [...new Set(lines.map((line) => dubaiMonth(line.paidAt)).filter(Boolean))].sort().reverse();
   if (isYearMonth(month) && !months.includes(month)) months.unshift(month);
   const vendorList = [...new Set(lines.map((l) => l.isPlatformOwn ? "Nirvan Earth" : (l.vendorName || "")).filter(Boolean))].sort();
@@ -1645,7 +1654,7 @@ async function renderOrders(me) {
         ${months.map((item) => `<button class="month-pick" type="button" data-order-month="${esc(item)}" aria-pressed="${month === item ? "true" : "false"}">${esc(shortMonth(item))}</button>`).join("")}
       </div>
       <div class="filters" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-        <input id="filter" placeholder="Search order, product, or vendor" aria-label="Search orders" style="flex:1;min-width:200px;" />
+        <input id="filter" value="${esc(search)}" placeholder="Search order, product, or vendor" aria-label="Search orders" style="flex:1;min-width:200px;" />
         <select id="vendor-filter" aria-label="Filter by vendor" style="padding:8px 12px;border:1px solid var(--border);border-radius:8px;background:white;font-size:13px;">
           <option value="">All vendors (${vendorList.length})</option>
           ${vendorList.map((v) => `<option value="${esc(v)}" ${vendorParam.toLowerCase() === v.toLowerCase() ? "selected" : ""}>${esc(v)}</option>`).join("")}

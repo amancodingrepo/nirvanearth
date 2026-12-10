@@ -3,6 +3,68 @@ import type { AppConfig } from "./config.ts";
 import { ingestShopifyOrder } from "./ingest.ts";
 import type { ShopifyOrder } from "./types.ts";
 
+export const RETURN_SAMPLE_SHOPIFY_ID = "9005";
+
+/** Fulfilled demo sale that the buyer returned in full. Payout stays at zero. */
+export function returnSampleOrder(): ShopifyOrder {
+  return {
+    id: 9005,
+    name: "#9005",
+    currency: "AED",
+    financial_status: "refunded",
+    fulfillment_status: "fulfilled",
+    gateway: "shopify_payments",
+    processed_at: "2026-11-12T08:00:00.000Z",
+    taxes_included: true,
+    fulfillments: [{ created_at: "2026-11-12T12:00:00.000Z", line_items: [{ id: 6 }] }],
+    refunds: [
+      {
+        id: 90051,
+        refund_line_items: [{ line_item_id: 6, quantity: 1, subtotal: "115.00", total_tax: "5.00" }],
+      },
+    ],
+    line_items: [
+      {
+        id: 6,
+        title: "Test return — Desert rose oil 30ml",
+        quantity: 1,
+        price: "115.00",
+        vendor: "Desert Botanics",
+        product_id: 505,
+        tax_lines: [{ price: "5.00", title: "VAT" }],
+        properties: [
+          { name: "webkul_seller_id", value: "desert" },
+          { name: "included_delivery_allowance", value: "10" },
+          { name: "delivery_allocation", value: "vendor" },
+        ],
+      },
+    ],
+  };
+}
+
+export async function ensureReturnSample(db: PrismaClient, config: AppConfig) {
+  await db.vendor.upsert({
+    where: { externalKey: "desert" },
+    create: {
+      name: "Desert Botanics",
+      email: "vendor.desert@example.com",
+      webkulSellerId: "desert",
+      externalKey: "desert",
+      vatRegistered: true,
+      stripeAccountId: "acct_test_desert",
+      tradeLicenceRef: "TL-TEST-DESERT",
+    },
+    update: {},
+  });
+  const existing = await db.orderLine.findFirst({
+    where: { shopifyOrderId: RETURN_SAMPLE_SHOPIFY_ID },
+    select: { id: true },
+  });
+  if (existing) return { created: false };
+  const result = await ingestShopifyOrder(db, config, returnSampleOrder(), "seed");
+  return { created: true, lineCount: result.lineCount };
+}
+
 export async function runSeedDemo(db: PrismaClient, config: AppConfig) {
   for (const email of config.approverEmails) {
     await db.adminUser.upsert({ where: { email }, create: { email }, update: {} });
@@ -148,6 +210,7 @@ export async function runSeedDemo(db: PrismaClient, config: AppConfig) {
         },
       ],
     },
+    returnSampleOrder(),
   ];
 
   let ordersUpserted = 0;

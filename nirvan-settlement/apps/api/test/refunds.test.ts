@@ -3,6 +3,7 @@ import { after, before, beforeEach, describe, it } from "node:test";
 import { loadConfig, type AppConfig } from "../src/config.ts";
 import { disconnectDb, getDb, resetDatabase } from "../src/db.ts";
 import { applyStripeDispute, ingestShopifyOrder } from "../src/ingest.ts";
+import { ensureReturnSample } from "../src/seed-demo.ts";
 import { generateMonthPack } from "../src/pack.ts";
 import type { ShopifyOrder } from "../src/types.ts";
 import type { PrismaClient } from "@prisma/client";
@@ -71,6 +72,25 @@ function order(input: {
 }
 
 describe("Shopify refunds in the settlement ledger", () => {
+  it("adds the dashboard test return once, with nothing left to pay", async () => {
+    const first = await ensureReturnSample(db, config);
+    const second = await ensureReturnSample(db, config);
+    assert.equal(first.created, true);
+    assert.equal(second.created, false);
+
+    const line = await db.orderLine.findFirstOrThrow({
+      where: { shopifyOrderId: "9005" },
+      include: { adjustments: true },
+    });
+    assert.equal(line.title, "Test return — Desert rose oil 30ml");
+    assert.equal(line.status, "blocked");
+    assert.equal(line.blockReason, "refunded");
+    assert.equal(Number(line.vendorNet), 0);
+    assert.equal(Number(line.commissionAmount), 0);
+    assert.equal(line.adjustments.filter((item) => item.type === "refund").length, 1);
+    assert.equal(await db.orderLine.count({ where: { shopifyOrderId: "9005" } }), 1);
+  });
+
   it("recalculates only the refunded line in a mixed cart", async () => {
     await ingestShopifyOrder(db, config, order({
       id: 9201,
