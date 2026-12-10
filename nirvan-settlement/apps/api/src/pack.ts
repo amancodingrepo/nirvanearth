@@ -63,6 +63,7 @@ export async function generateMonthPack(
   const payoutByVendor = new Map(vendors.map((vendor) => [vendor.id, vendor.payoutMethod]));
   await writeGroups(db, pack.id, "payable", payable, payoutByVendor);
   await writeGroups(db, pack.id, "held", held, payoutByVendor);
+  await applyOpenClawbacks(db, pack.id);
 
   await recordAudit(db, "pack.generated", actorEmail, {
     packId: pack.id,
@@ -82,9 +83,89 @@ async function detachPack(db: PrismaClient, packId: string): Promise<void> {
       where: { settlementLineId: { in: ids } },
       data: { settlementLineId: null, status: "open", blockReason: null },
     });
+    await db.adjustment.updateMany({
+      where: { appliedSettlementLineId: { in: ids } },
+      data: { status: "open", appliedSettlementLineId: null, resolvedAt: null },
+    });
+    await db.adjustment.deleteMany({ where: { externalId: { startsWith: `carry:${packId}:` } } });
     await db.transferAttempt.deleteMany({ where: { settlementLineId: { in: ids } } });
     await db.settlementLine.deleteMany({ where: { monthPackId: packId } });
   }
+}
+
+/** Deduct refunds and lost disputes that arrived after a vendor was already paid. */
+async function applyOpenClawbacks(db: PrismaClient, packId: string): Promise<void> {
+  const settlements = await db.settlementLine.findMany({
+    where: { monthPackId: packId, kind: "payable" },
+  });
+  if (settlements.length === 0) return;
+  const clawbacks = await db.adjustment.findMany({
+    where: {
+      status: "open",
+      vendorId: { in: settlements.map((line) => line.vendorId) },
+      type: { in: ["post_settlement_refund", "chargeback_clawback", "balance_carry"] },
+    },
+  });
+  const byVendor = new Map<string, typeof clawbacks>();
+  for (const item of clawbacks) {
+    if (!item.vendorId) continue;
+    const list = byVendor.get(item.vendorId) ?? [];
+    list.push(item);
+    byVendor.set(item.vendorId, list);
+  }
+
+  for (const settlement of settlements) {
+    const items = byVendor.get(settlement.vendorId) ?? [];
+    if (items.length === 0) continue;
+    const sales = money(settlement.vendorNetSum);
+    const debt = roundPack(items.reduce((sum, item) => sum + money(item.amount), 0));
+    const net = roundPack(sales - debt);
+    const appliedAt = new Date();
+    if (net > 0) {
+      await db.settlementLine.update({
+        where: { id: settlement.id },
+        data: { vendorNetSum: dec(net), adjustmentSum: dec(debt) },
+      });
+      await db.adjustment.updateMany({
+        where: { id: { in: items.map((item) => item.id) } },
+        data: { status: "resolved", appliedSettlementLineId: settlement.id, resolvedAt: appliedAt },
+      });
+      continue;
+    }
+    await db.settlementLine.update({
+      where: { id: settlement.id },
+      data: { vendorNetSum: dec(0), adjustmentSum: dec(sales), status: "carried" },
+    });
+    await db.adjustment.updateMany({
+      where: { id: { in: items.map((item) => item.id) } },
+      data: { status: "resolved", appliedSettlementLineId: settlement.id, resolvedAt: appliedAt },
+    });
+    const remainder = roundPack(debt - sales);
+    if (remainder > 0.001) {
+      const externalId = `carry:${packId}:${settlement.vendorId}`;
+      await db.adjustment.upsert({
+        where: { externalId },
+        create: {
+          externalId,
+          vendorId: settlement.vendorId,
+          type: "balance_carry",
+          amount: dec(remainder),
+          status: "open",
+          source: "ledger",
+        },
+        update: {
+          amount: dec(remainder),
+          status: "open",
+          appliedSettlementLineId: null,
+          resolvedAt: null,
+        },
+      });
+    }
+  }
+}
+
+function roundPack(amount: number): number {
+  return Math.round((amount + Number.EPSILON) * 100) / 100;
 }
 
 async function writeGroups(
@@ -219,7 +300,7 @@ export async function approvePack(
 
   const refreshed = await getPack(db, pack.id);
   const payable = refreshed.lines.filter((line) => line.kind === "payable");
-  const allApproved = payable.every((line) => ["approved", "transferred", "failed"].includes(line.status));
+  const allApproved = payable.every((line) => ["approved", "transferred", "failed", "carried"].includes(line.status));
   if (allApproved && refreshed.status !== "approved") {
     await db.monthPack.update({ where: { id: pack.id }, data: { status: "approved" } });
     await db.approval.create({

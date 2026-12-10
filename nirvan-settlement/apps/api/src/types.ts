@@ -41,7 +41,9 @@ export interface ShopifyOrder {
     id?: number | string;
     refund_line_items?: Array<{
       line_item_id?: number | string;
+      quantity?: number;
       subtotal?: string | number;
+      total_tax?: string | number;
     }>;
   }>;
   nirvan_adjustments?: Array<{

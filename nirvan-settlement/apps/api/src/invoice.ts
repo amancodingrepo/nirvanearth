@@ -95,9 +95,9 @@ export async function invoicePdfForLine(db: PrismaClient, lineId: string): Promi
   const vat = orderLines.reduce((sum, line) => sum + money(line.vendorVat), 0);
   const commission = orderLines.reduce((sum, line) => sum + money(line.commissionAmount), 0);
   const allowance = orderLines.reduce((sum, line) => sum + money(line.deliveryAllowance), 0);
-  const adjustments = await db.adjustment.aggregate({
-    where: { orderLineId: { in: orderLines.map((line) => line.id) }, status: "resolved" },
-    _sum: { amount: true },
+  const recoveries = await db.adjustment.findMany({
+    where: { appliedSettlementLineId: invoice.line.id },
+    include: { line: { include: { order: true } } },
   });
   const payload = invoice.pack.ruleVersion?.payload as { commissionRate?: number; rulesVersion?: string } | null;
   const rate = typeof payload?.commissionRate === "number" ? payload.commissionRate : 0.2;
@@ -114,18 +114,28 @@ export async function invoicePdfForLine(db: PrismaClient, lineId: string): Promi
     rate,
     rulesVersion: payload?.rulesVersion || "2026-10-28",
     vat,
-    adjustments: money(adjustments._sum.amount ?? 0),
+    adjustments: -recoveries.reduce((sum, item) => sum + money(item.amount), 0),
     net: money(invoice.amount),
     transferId: invoice.stripeTransferId,
     transferredAt: invoice.transferredAt,
-    lines: orderLines.map((line) => ({
-      orderNumber: line.order?.orderNumber ?? line.shopifyOrderId,
-      title: line.title,
-      base: money(line.commissionBase),
-      commission: money(line.commissionAmount),
-      vat: money(line.vendorVat),
-      net: money(line.vendorNet),
-    })),
+    lines: [
+      ...orderLines.map((line) => ({
+        orderNumber: line.order?.orderNumber ?? line.shopifyOrderId,
+        title: line.title,
+        base: money(line.commissionBase),
+        commission: money(line.commissionAmount),
+        vat: money(line.vendorVat),
+        net: money(line.vendorNet),
+      })),
+      ...recoveries.map((item) => ({
+        orderNumber: item.line?.order?.orderNumber ?? item.shopifyOrderId ?? "Refund",
+        title: item.type === "chargeback_clawback" ? "Chargeback" : "Refund after payout",
+        base: 0,
+        commission: 0,
+        vat: 0,
+        net: -money(item.amount),
+      })),
+    ],
   });
   if (bytes.length === 0) throw new HttpError(500, "Payment advice PDF was empty.");
   return { filename: `${invoice.number}.pdf`, bytes };

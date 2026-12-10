@@ -436,7 +436,9 @@ describe("Shopify-sourced delivery & free Webkul path settlement", () => {
 
     line = await db.orderLine.findFirstOrThrow({ where: { shopifyLineId: "701" } });
     assert.equal(line.status, "blocked");
-    assert.equal(line.blockReason, "open_adjustment");
+    assert.equal(line.blockReason, "refunded");
+    assert.equal(Number(line.vendorNet), 0);
+    assert.equal(Number(line.commissionAmount), 0);
   });
 
   it("7. Missing seller ID on non-own line marks needs_review", async () => {

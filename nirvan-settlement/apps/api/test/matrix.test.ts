@@ -339,7 +339,7 @@ describe("settlement matrix", () => {
     assert.equal(line.blockReason, "cancelled");
   });
 
-  it("7 open refund: blocked and not transferred", async () => {
+  it("7 full refund before payout: blocked and not transferred", async () => {
     await vendor("Desert Botanics", { stripeAccountId: "acct_desert" });
     await ingest(order({
       id: 7,
@@ -350,7 +350,8 @@ describe("settlement matrix", () => {
     }));
     const line = await db.orderLine.findFirstOrThrow();
     assert.equal(line.status, "blocked");
-    assert.equal(line.blockReason, "open_adjustment");
+    assert.equal(line.blockReason, "refunded");
+    assert.equal(Number(line.vendorNet), 0);
     const gateway = new SimulatedGateway();
     const pack = await generateMonthPack(db, config, "2026-09", ACTOR, NOW);
     assert.equal(pack.lines.filter((item) => item.kind === "payable").length, 0);

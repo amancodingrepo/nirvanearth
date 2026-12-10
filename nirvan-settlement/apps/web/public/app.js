@@ -170,7 +170,7 @@ function holdReason(reason) {
     unpaid: "The order is not paid.",
     not_fulfilled: "The order has not been delivered yet.",
     return_window: "The 14-day return window is still open.",
-    open_adjustment: "A refund or dispute is still open.",
+    open_adjustment: "A return or dispute is still open.",
   };
   return labels[reason] || String(reason || "").replaceAll("_", " ");
 }
@@ -1333,7 +1333,7 @@ function payRows(lines, payoutsEnabled) {
                 ${line.deliverySource && line.deliverySource !== "none" ? `<div class="muted" style="font-size:10px;">${esc(line.deliverySource)}</div>` : ""}
               </td>
               <td class="num" style="color:var(--info)">+ ${aed(line.vat)}</td>
-              <td class="num" style="font-weight:700;color:var(--success);font-size:14px;">= ${aed(line.net)}</td>
+              <td class="num" style="font-weight:700;color:var(--success);font-size:14px;">= ${aed(line.net)}${Number(line.adjustmentSum) > 0 ? `<div class="muted" style="font-size:10px;">Includes −${aed(line.adjustmentSum)} refund</div>` : ""}</td>
               <td>${badge(line.status)}${line.needsReview ? ` <span class="badge warning" style="margin-left:4px;">Needs Review</span>` : ""}</td>
               <td class="wrap">
                 ${line.invoiceNumber ? `<div><a href="/api/lines/${esc(line.id)}/invoice">Download payment advice</a></div>` : ""}
@@ -1591,6 +1591,8 @@ function orderPairs(lines) {
                 ${line.fulfilledAt ? `Delivered to customer on <strong>${when(line.fulfilledAt)}</strong>.` : "Not marked delivered in Shopify yet."}
                 ${line.returnWindowEndsAt ? ` The 14-day customer return window ends on <strong>${when(line.returnWindowEndsAt)}</strong>. Once that day passes without customer returns, this payout is fully unlocked for payment.` : ""}
                 ${line.blockReason ? `<div style="color:var(--critical);font-weight:600;margin-top:6px;">⚠️ Reason currently held: ${esc(holdReason(line.blockReason))}</div>` : ""}
+                ${Number(line.refundedAmount) > 0 ? `<div style="margin-top:6px;">Shopify refunded ${aed(line.refundedAmount)} on this product. Vendor payout uses what is left.</div>` : ""}
+                ${Number(line.recoveryAmount) > 0 ? `<div style="margin-top:6px;">${aed(line.recoveryAmount)} will be deducted from a later settlement. This product was already paid, and that payment is not changed.</div>` : ""}
               </div>
             `}
           </div>

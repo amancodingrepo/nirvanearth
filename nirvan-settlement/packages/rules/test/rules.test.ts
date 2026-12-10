@@ -19,6 +19,7 @@ import {
   parseDeliveryAllowance,
   parseSellerSignal,
   qualifyLine,
+  remainingLine,
   resolveSeller,
   returnWindowEndsAt,
   roundMoney,
@@ -848,5 +849,42 @@ describe("Shopify-sourced delivery allocation", () => {
     const allocations = allocateOrderDelivery(lines, []);
     assert.equal(allocations[0].needsReview, true);
     assert.equal(allocations[0].reviewReason, "no_seller_id");
+  });
+});
+
+describe("refund remaining line", () => {
+  const original = { gross: 115, discount: 0, quantity: 1, vendorVat: 5, deliveryAllowance: 10 };
+
+  it("clears a full refund", () => {
+    const left = remainingLine({ ...original, refunds: [{ quantity: 1, subtotal: 115, totalTax: 5 }] });
+    assert.equal(left.fullyRefunded, true);
+    assert.equal(left.gross, 0);
+    assert.equal(left.vendorVat, 0);
+    assert.equal(left.deliveryAllowance, 0);
+  });
+
+  it("keeps half the allowance and VAT when one of two units is refunded", () => {
+    const left = remainingLine({
+      gross: 230,
+      discount: 0,
+      quantity: 2,
+      vendorVat: 10,
+      deliveryAllowance: 20,
+      refunds: [{ quantity: 1, subtotal: 115, totalTax: 5 }],
+    });
+    assert.equal(left.fullyRefunded, false);
+    assert.equal(left.gross, 115);
+    assert.equal(left.vendorVat, 5);
+    assert.equal(left.deliveryAllowance, 10);
+    const money = calculateCommission({
+      gross: left.gross,
+      discount: left.discount,
+      vendorVat: left.vendorVat,
+      deliveryAllowance: left.deliveryAllowance,
+      taxesIncluded: true,
+    });
+    assert.equal(money.commissionBase, 100);
+    assert.equal(money.commissionAmount, 20);
+    assert.equal(money.vendorNet, 95);
   });
 });

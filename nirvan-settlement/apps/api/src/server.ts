@@ -8,7 +8,7 @@ import type { PrismaClient } from "@prisma/client";
 import { actorFromRequest, clearSessionCookie, passwordsMatch, sessionCookieOptions, setSessionCookie } from "./auth.ts";
 import type { AppConfig } from "./config.ts";
 import { HttpError } from "./config.ts";
-import { enrichLines, ingestShopifyOrder, qualifyAll, requalifyLines } from "./ingest.ts";
+import { applyStripeDispute, enrichLines, ingestShopifyOrder, qualifyAll, requalifyLines } from "./ingest.ts";
 import { runSeedDemo } from "./seed-demo.ts";
 import { createMailer, type Mailer } from "./mailer.ts";
 import { approvePack, generateMonthPack, getPack, submitPack } from "./pack.ts";
@@ -300,7 +300,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
             }
           : {}),
       },
-      include: { vendor: true, order: true },
+      include: { vendor: true, order: true, adjustments: true },
       orderBy: { paidAt: "desc" },
     });
     return { lines: lines.map(presentLine) };
@@ -610,6 +610,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     const event = constructStripeEvent(config, raw, signature);
     if (event.type.startsWith("payout.")) {
       await applyPayoutEvent(db, event as Parameters<typeof applyPayoutEvent>[1]);
+    }
+    if (event.type === "charge.dispute.created" || event.type === "charge.dispute.closed") {
+      await applyStripeDispute(db, config, {
+        type: event.type,
+        data: { object: event.data.object as unknown as Record<string, unknown> },
+      });
     }
     return { received: true };
   });

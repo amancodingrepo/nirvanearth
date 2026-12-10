@@ -49,6 +49,16 @@ export async function executePack(
 
   for (const line of pack.lines) {
     if (line.kind !== "payable") continue;
+    if (line.status === "carried" || money(line.vendorNetSum) <= 0) {
+      results.push({
+        lineId: line.id,
+        vendorName: line.vendor.name,
+        status: "skipped",
+        error: "non_positive_net",
+        simulated: gateway.mode === "simulated",
+      });
+      continue;
+    }
     if (line.status === "transferred" || line.stripeTransferId) {
       if (line.stripeTransferId) {
         await ensureSettlementInvoice(db, config, mailer, { lineId: line.id, actorEmail });
@@ -348,7 +358,8 @@ async function closePackIfSettled(db: PrismaClient, packId: string): Promise<voi
   if (!["approved", "executing"].includes(refreshed.status)) return;
   const payable = refreshed.lines.filter((line) => line.kind === "payable");
   const finished =
-    payable.length === 0 || payable.every((line) => line.status === "transferred" || line.status === "manual_paid");
+    payable.length === 0 ||
+    payable.every((line) => line.status === "transferred" || line.status === "manual_paid" || line.status === "carried");
   await db.monthPack.update({
     where: { id: packId },
     data: { status: finished ? "closed" : "executing" },

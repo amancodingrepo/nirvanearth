@@ -7,11 +7,13 @@ import {
   lockDeliveryAllocation,
   parseDeliveryAllowance,
   qualifyLine,
+  remainingLine,
   resolveSeller,
   returnWindowEndsAt,
   roundMoney,
   type DeliveryAllocation,
   type DeliverySource,
+  type RefundSlice,
 } from "@nirvan/rules";
 import { recordAudit } from "./audit.ts";
 import type { AppConfig } from "./config.ts";
@@ -20,6 +22,7 @@ import { ensureActiveRule, payloadFromConfig, readPayload, type RulePayload } fr
 import type { ShopifyLineItem, ShopifyOrder } from "./types.ts";
 
 const PAID_STATUSES = new Set(["paid", "partially_paid", "partially_refunded", "refunded"]);
+const CLAWBACK_TYPES = new Set(["post_settlement_refund", "chargeback_clawback", "balance_carry"]);
 
 export async function ingestShopifyOrder(
   db: PrismaClient,
@@ -319,11 +322,24 @@ async function recordOwnProductDelivery(
   db: PrismaClient,
   shopifyOrderId: string,
 ): Promise<{ ownProductSubtotal: number; expectedOwnDelivery: number }> {
-  const lines = await db.orderLine.findMany({ where: { shopifyOrderId } });
+  const lines = await db.orderLine.findMany({
+    where: { shopifyOrderId },
+    include: { adjustments: true, order: true },
+  });
   const ownProductSubtotal = roundMoney(
-    lines
-      .filter((line) => line.isPlatformOwn)
-      .reduce((sum, line) => sum + Number(line.gross) - Number(line.discount), 0),
+    Math.max(
+      0,
+      lines
+        .filter((line) => line.isPlatformOwn)
+        .reduce((sum, line) => {
+          if (line.order.financialStatus === "refunded") return sum;
+          const selling = Number(line.gross) - Number(line.discount);
+          const refunded = line.adjustments
+            .filter((item) => item.type === "refund" || (item.type === "chargeback" && item.status === "resolved"))
+            .reduce((refundSum, item) => refundSum + Number(item.amount), 0);
+          return sum + Math.max(0, selling - refunded);
+        }, 0),
+    ),
   );
   const expectedOwnDelivery = expectedOwnProductDeliveryAed(ownProductSubtotal);
   await db.orderSnapshot.update({
@@ -454,16 +470,23 @@ async function syncRefunds(db: PrismaClient, order: ShopifyOrder, shopifyOrderId
           externalId,
           shopifyOrderId,
           orderLineId: line?.id,
+          vendorId: line?.vendorId,
           type: "refund",
           amount: dec(roundMoney(Number(item.subtotal ?? 0))),
-          status: "open",
+          quantity: item.quantity != null ? Math.max(0, Math.round(Number(item.quantity))) : null,
+          refundedTax: dec(roundMoney(Number(item.total_tax ?? 0))),
+          status: "resolved",
           source: "shopify",
+          resolvedAt: new Date(),
         },
         update: {
           orderLineId: line?.id,
+          vendorId: line?.vendorId,
           amount: dec(roundMoney(Number(item.subtotal ?? 0))),
-          status: "open",
-          resolvedAt: null,
+          quantity: item.quantity != null ? Math.max(0, Math.round(Number(item.quantity))) : null,
+          refundedTax: dec(roundMoney(Number(item.total_tax ?? 0))),
+          status: "resolved",
+          resolvedAt: new Date(),
         },
       });
     }
@@ -527,7 +550,14 @@ function recalculateStoredLine(
 ) {
   const resolved = roundMoney(
     line.adjustments
-      .filter((item) => item.status === "resolved" && item.orderLineId === line.id)
+      .filter(
+        (item) =>
+          item.status === "resolved" &&
+          item.orderLineId === line.id &&
+          item.type !== "refund" &&
+          item.type !== "chargeback" &&
+          !CLAWBACK_TYPES.has(item.type),
+      )
       .reduce((sum, item) => sum + Number(item.amount), 0),
   );
   const raw = line.order.rawJson as unknown as ShopifyOrder;
@@ -562,24 +592,47 @@ function recalculateStoredLine(
     : 0;
   const vendorCommission =
     line.vendor?.commissionRate != null ? Number(line.vendor.commissionRate) : payload.commissionRate;
-  const money = calculateCommission({
+  const financialStatus = raw.financial_status ?? line.order.financialStatus;
+  const remaining = remainingLine({
     gross: Number(line.gross),
     discount: Number(line.discount),
+    quantity: line.quantity,
     vendorVat,
-    vatRegistered,
-    taxesIncluded: line.taxesIncluded,
-    commissionRate: vendorCommission,
-    includeVendorVatInNet: payload.includeVendorVatInNet,
-    excludeDeliveryAllowanceFromCommissionBase: payload.excludeDeliveryAllowanceFromCommissionBase,
-    isPlatformOwn: line.isPlatformOwn,
-    resolvedAdjustment: resolved,
     deliveryAllowance: delivery.amount,
-    deliveryAllocation: delivery.allocation,
-    deliveryAllocated: effectiveAlloc.deliveryAllocated,
-    deliverySource: effectiveAlloc.deliverySource,
-    needsReview: effectiveAlloc.needsReview,
+    refunds: refundSlices(line),
   });
-  const financialStatus = raw.financial_status ?? line.order.financialStatus;
+  const cleared = remaining.fullyRefunded || financialStatus === "refunded" || Boolean(raw.cancelled_at);
+  const allowanceScale = delivery.amount > 0 ? remaining.deliveryAllowance / delivery.amount : cleared ? 0 : 1;
+  const money = cleared
+    ? {
+        productNetExVat: 0,
+        vendorVat: 0,
+        commissionBase: 0,
+        commissionAmount: 0,
+        vendorNet: 0,
+        deliveryAllowance: 0,
+        deliveryAllocation: "unassigned" as DeliveryAllocation,
+        deliveryAllocated: 0,
+        deliverySource: "none" as DeliverySource,
+        needsReview: effectiveAlloc.needsReview,
+      }
+    : calculateCommission({
+        gross: remaining.gross,
+        discount: remaining.discount,
+        vendorVat: remaining.vendorVat,
+        vatRegistered,
+        taxesIncluded: line.taxesIncluded,
+        commissionRate: vendorCommission,
+        includeVendorVatInNet: payload.includeVendorVatInNet,
+        excludeDeliveryAllowanceFromCommissionBase: payload.excludeDeliveryAllowanceFromCommissionBase,
+        isPlatformOwn: line.isPlatformOwn,
+        resolvedAdjustment: resolved,
+        deliveryAllowance: remaining.deliveryAllowance,
+        deliveryAllocation: delivery.allocation,
+        deliveryAllocated: roundMoney(effectiveAlloc.deliveryAllocated * allowanceScale),
+        deliverySource: effectiveAlloc.deliverySource,
+        needsReview: effectiveAlloc.needsReview,
+      });
   const qualification = qualifyLine({
     isPlatformOwn: line.isPlatformOwn,
     vendorId: line.vendorId,
@@ -587,13 +640,103 @@ function recalculateStoredLine(
     returnWindowEndsAt: line.fulfilledAt
       ? returnWindowEndsAt(line.fulfilledAt, payload.returnWindowDays)
       : line.returnWindowEndsAt,
-    hasOpenAdjustment: line.adjustments.some((item) => item.status === "open"),
+    hasOpenAdjustment: line.adjustments.some((item) => item.status === "open" && !CLAWBACK_TYPES.has(item.type)),
     now,
     cancelled: Boolean(raw.cancelled_at) || financialStatus === "voided",
-    financialStatus,
+    financialStatus: cleared && financialStatus !== "voided" && !raw.cancelled_at ? "refunded" : financialStatus,
     needsReview: effectiveAlloc.needsReview,
   });
+  if (cleared && !line.isPlatformOwn && !qualification.qualified && qualification.reason !== "cancelled") {
+    return { money, qualification: { qualified: false, status: "blocked" as const, reason: "refunded" } };
+  }
   return { money, qualification };
+}
+
+function refundSlices(line: { adjustments: Array<{ type: string; status: string; amount: { toString(): string } | number; quantity: number | null; refundedTax: { toString(): string } | number }> }): RefundSlice[] {
+  return line.adjustments
+    .filter((item) => item.type === "refund" || (item.type === "chargeback" && item.status === "resolved" && Number(item.amount) > 0))
+    .map((item) => ({
+      quantity: item.quantity ?? undefined,
+      subtotal: Number(item.amount),
+      totalTax: Number(item.refundedTax ?? 0),
+    }));
+}
+
+/** Vendor net already paid, minus the net still due after a Shopify refund or a lost dispute. */
+async function recordSettlementGap(
+  db: PrismaClient,
+  line: StoredLine,
+  paidNet: number,
+  ruleNet: number,
+): Promise<void> {
+  if (line.isPlatformOwn || !line.vendorId || refundSlices(line).length === 0) return;
+  const already = roundMoney(
+    line.adjustments
+      .filter((item) => item.type === "post_settlement_refund" || item.type === "chargeback_clawback")
+      .reduce((sum, item) => sum + Number(item.amount), 0),
+  );
+  const incremental = roundMoney(paidNet - ruleNet - already);
+  if (incremental <= 0.001) return;
+  const source = [...line.adjustments]
+    .reverse()
+    .find((item) => item.type === "refund" || (item.type === "chargeback" && item.status === "resolved"));
+  const externalId = source?.externalId
+    ? `clawback:${source.externalId}`
+    : `clawback:${line.id}:${already.toFixed(2)}`;
+  await db.adjustment.upsert({
+    where: { externalId },
+    create: {
+      externalId,
+      shopifyOrderId: line.shopifyOrderId,
+      orderLineId: line.id,
+      vendorId: line.vendorId,
+      type: source?.type === "chargeback" ? "chargeback_clawback" : "post_settlement_refund",
+      amount: dec(incremental),
+      status: "open",
+      source: source?.type === "chargeback" ? "stripe" : "shopify",
+    },
+    update: {},
+  });
+  await recordAudit(db, "settlement.clawback", "shopify-refund", {
+    shopifyOrderId: line.shopifyOrderId,
+    shopifyLineId: line.shopifyLineId,
+    vendorId: line.vendorId,
+    paidNet,
+    ruleNet,
+    amount: incremental,
+  });
+}
+
+async function recomputeOpenSettlement(db: PrismaClient, settlementLineId: string): Promise<void> {
+  const settlement = await db.settlementLine.findUnique({
+    where: { id: settlementLineId },
+    include: { orderLines: true },
+  });
+  if (!settlement || settlementAmountIsFrozen(settlement)) return;
+  if (settlement.orderLines.length === 0) {
+    await db.transferAttempt.deleteMany({ where: { settlementLineId } });
+    try {
+      await db.settlementLine.delete({ where: { id: settlementLineId } });
+    } catch {
+      // A statement can keep the row. The paid amount is not changed here.
+    }
+    return;
+  }
+  const sales = roundMoney(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.vendorNet), 0));
+  const sources = new Set(settlement.orderLines.filter((item) => moneyOf(item.deliveryAllocated) > 0).map((item) => item.deliverySource));
+  await db.settlementLine.update({
+    where: { id: settlement.id },
+    data: {
+      commissionBaseSum: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.commissionBase), 0)),
+      commissionSum: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.commissionAmount), 0)),
+      vendorNetSum: dec(Math.max(0, roundMoney(sales - moneyOf(settlement.adjustmentSum)))),
+      shippingSum: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.shippingAmount), 0)),
+      deliveryAllocated: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.deliveryAllocated), 0)),
+      deliverySource: sources.size === 1 ? [...sources][0] : sources.size > 1 ? "allowance" : "none",
+      needsReview: settlement.orderLines.some((item) => item.needsReview),
+      orderLineCount: settlement.orderLines.length,
+    },
+  });
 }
 
 function computeOrderAllocations(orderLines: StoredLine[], payload: RulePayload) {
@@ -680,9 +823,16 @@ export async function refreshLineQualification(
     const allocMap = computeOrderAllocations(orderLines, payload);
 
     for (const line of orderLines) {
-      if (line.status === "packed") continue;
       const alloc = allocMap.get(line.shopifyLineId);
+      const paidNet = moneyOf(line.vendorNet);
       const { money, qualification } = recalculateStoredLine(line, payload, now, alloc);
+      const frozen = settlementAmountIsFrozen(line.settlementLine);
+      if (line.status === "packed" && frozen) {
+        await recordSettlementGap(db, line, paidNet, money.vendorNet);
+        continue;
+      }
+      const settlementId = line.settlementLineId;
+      const leavePacked = line.status === "packed" && qualification.qualified;
       await db.orderLine.update({
         where: { id: line.id },
         data: {
@@ -699,10 +849,12 @@ export async function refreshLineQualification(
           returnWindowEndsAt: line.fulfilledAt
             ? returnWindowEndsAt(line.fulfilledAt, payload.returnWindowDays)
             : line.returnWindowEndsAt,
-          status: qualification.status,
-          blockReason: qualification.qualified ? null : qualification.reason,
+          status: leavePacked ? "packed" : qualification.status,
+          blockReason: leavePacked ? null : qualification.qualified ? null : qualification.reason,
+          settlementLineId: leavePacked ? settlementId : null,
         },
       });
+      if (settlementId && !frozen) await recomputeOpenSettlement(db, settlementId);
     }
   }
 }
@@ -753,7 +905,8 @@ export async function requalifyLines(
       const previousNet = moneyOf(line.vendorNet);
       const ruleNet = money.vendorNet;
       const settlementPaidSum = line.settlementLine ? moneyOf(line.settlementLine.vendorNetSum) : previousNet;
-      const keepPacked = line.status === "packed" || frozen;
+      const keepPacked = (line.status === "packed" || frozen) && (frozen || qualification.qualified);
+      if (frozen) await recordSettlementGap(db, line, previousNet, ruleNet);
 
       await db.orderLine.update({
         where: { id: line.id },
@@ -773,6 +926,7 @@ export async function requalifyLines(
             : line.returnWindowEndsAt,
           status: keepPacked ? "packed" : qualification.status,
           blockReason: keepPacked ? null : qualification.qualified ? null : qualification.reason,
+          settlementLineId: keepPacked ? line.settlementLineId : null,
         },
       });
 
@@ -800,7 +954,15 @@ export async function requalifyLines(
     include: { orderLines: true },
   });
   for (const settlement of settlements) {
-    if (settlement.orderLines.length === 0) continue;
+    if (settlement.orderLines.length === 0) {
+      await db.transferAttempt.deleteMany({ where: { settlementLineId: settlement.id } });
+      try {
+        await db.settlementLine.delete({ where: { id: settlement.id } });
+      } catch {
+        // Leave a row that a statement still points at.
+      }
+      continue;
+    }
     const sources = new Set(settlement.orderLines.filter((l) => moneyOf(l.deliveryAllocated) > 0).map((l) => l.deliverySource));
     const deliverySource = sources.size === 1 ? [...sources][0] : sources.size > 1 ? "allowance" : "none";
     await db.settlementLine.update({
@@ -808,7 +970,15 @@ export async function requalifyLines(
       data: {
         commissionBaseSum: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.commissionBase), 0)),
         commissionSum: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.commissionAmount), 0)),
-        vendorNetSum: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.vendorNet), 0)),
+        vendorNetSum: dec(
+          Math.max(
+            0,
+            roundMoney(
+              settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.vendorNet), 0) -
+                moneyOf(settlement.adjustmentSum),
+            ),
+          ),
+        ),
         shippingSum: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.shippingAmount), 0)),
         deliveryAllocated: dec(settlement.orderLines.reduce((sum, item) => sum + moneyOf(item.deliveryAllocated), 0)),
         deliverySource,
@@ -829,4 +999,73 @@ export async function requalifyLines(
 export async function qualifyAll(db: PrismaClient, config: AppConfig, now = new Date()): Promise<number> {
   await refreshLineQualification(db, config, null, now);
   return db.orderLine.count({ where: { status: "qualified" } });
+}
+
+/**
+ * Stripe dispute on the platform balance. An open dispute holds the vendor line.
+ * A lost dispute reduces what the vendor is still owed, or creates a clawback when the line was already paid.
+ * A won dispute releases the hold. The order is matched from dispute metadata `shopify_order_id` or `order_id`.
+ */
+export async function applyStripeDispute(
+  db: PrismaClient,
+  config: AppConfig,
+  event: { type: string; data: { object: Record<string, unknown> } },
+): Promise<{ matched: boolean }> {
+  const dispute = event.data.object;
+  const disputeId = String(dispute.id ?? "");
+  if (!disputeId) return { matched: false };
+  const currency = String(dispute.currency ?? "aed").toLowerCase();
+  const metadata = dispute.metadata && typeof dispute.metadata === "object" ? (dispute.metadata as Record<string, unknown>) : {};
+  const orderId = String(metadata.shopify_order_id ?? metadata.order_id ?? "");
+  if (!orderId || (currency && currency !== "aed")) {
+    await recordAudit(db, "dispute.unmatched", "stripe-webhook", { disputeId, type: event.type, currency });
+    return { matched: false };
+  }
+  const lines = await db.orderLine.findMany({
+    where: { shopifyOrderId: orderId, isPlatformOwn: false },
+  });
+  if (lines.length === 0) {
+    await recordAudit(db, "dispute.unmatched", "stripe-webhook", { disputeId, orderId });
+    return { matched: false };
+  }
+  const amount = roundMoney(Number(dispute.amount ?? 0) / 100);
+  const status = String(dispute.status ?? "");
+  const lost = event.type === "charge.dispute.closed" && status === "lost";
+  const won = event.type === "charge.dispute.closed" && status === "won";
+  const weights = lines.map((line) => Math.max(0, Number(line.gross) - Number(line.discount)));
+  const weightTotal = weights.reduce((sum, item) => sum + item, 0) || 1;
+  let allocated = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    const share = index === lines.length - 1 ? roundMoney(amount - allocated) : roundMoney((amount * weights[index]!) / weightTotal);
+    allocated = roundMoney(allocated + share);
+    const externalId = `stripe:dispute:${disputeId}:${line.id}`;
+    await db.adjustment.upsert({
+      where: { externalId },
+      create: {
+        externalId,
+        shopifyOrderId: orderId,
+        orderLineId: line.id,
+        vendorId: line.vendorId,
+        type: "chargeback",
+        amount: dec(won ? 0 : share),
+        status: won || lost ? "resolved" : "open",
+        source: "stripe",
+        resolvedAt: won || lost ? new Date() : null,
+      },
+      update: {
+        amount: dec(won ? 0 : share),
+        status: won || lost ? "resolved" : "open",
+        resolvedAt: won || lost ? new Date() : null,
+        vendorId: line.vendorId,
+      },
+    });
+  }
+  await refreshLineQualification(db, config, orderId, new Date());
+  await recordAudit(db, lost ? "dispute.lost" : won ? "dispute.won" : "dispute.opened", "stripe-webhook", {
+    disputeId,
+    orderId,
+    amount,
+  });
+  return { matched: true };
 }

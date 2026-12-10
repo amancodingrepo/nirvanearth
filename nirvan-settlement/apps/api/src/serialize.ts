@@ -30,6 +30,7 @@ export function presentLine(line: {
   returnWindowEndsAt: Date | null;
   status: string;
   blockReason: string | null;
+  adjustments?: Array<{ type: string; status: string; amount: Decimalish }>;
   vendor?: { id: string; name: string; vatRegistered: boolean; stripeAccountId: string | null } | null;
   order?: {
     orderNumber: string;
@@ -73,8 +74,17 @@ export function presentLine(line: {
     returnWindowEndsAt: line.returnWindowEndsAt,
     status: line.status,
     blockReason: line.blockReason,
+    refundedAmount: sumAdjustments(line.adjustments, (item) => item.type === "refund" || (item.type === "chargeback" && item.status === "resolved")),
+    recoveryAmount: sumAdjustments(line.adjustments, (item) => item.type === "post_settlement_refund" || item.type === "chargeback_clawback"),
     gateway: line.order?.gateway ?? null,
   };
+}
+
+function sumAdjustments(
+  adjustments: Array<{ type: string; status: string; amount: Decimalish }> | undefined,
+  include: (item: { type: string; status: string }) => boolean,
+): number {
+  return (adjustments ?? []).filter(include).reduce((sum, item) => sum + money(item.amount), 0);
 }
 
 export function presentPack(pack: {
@@ -95,6 +105,7 @@ export function presentPack(pack: {
     deliverySource?: string;
     needsReview?: boolean;
     orderLineCount: number;
+    adjustmentSum?: Decimalish;
     feeNotes: string | null;
     status: string;
     payoutMethod?: string;
@@ -111,13 +122,15 @@ export function presentPack(pack: {
   const methodOf = (line: { payoutMethod?: string }) => (line.payoutMethod === "manual_bank" ? "manual_bank" : "stripe_connect");
   const connectPayable = payable.filter((line) => methodOf(line) === "stripe_connect");
   const manualPayable = payable.filter((line) => methodOf(line) === "manual_bank");
-  const ruleNet = (line: { status?: string; stripeTransferId?: string | null; vendorNetSum: Decimalish; orderLines?: Array<{ vendorNet: Decimalish }> }) => {
+  const ruleNet = (line: { status?: string; stripeTransferId?: string | null; vendorNetSum: Decimalish; adjustmentSum?: Decimalish; orderLines?: Array<{ vendorNet: Decimalish }> }) => {
     if (line.status === "transferred" || line.status === "manual_paid" || Boolean(line.stripeTransferId)) {
       return money(line.vendorNetSum);
     }
-    return line.orderLines && line.orderLines.length > 0
+    const sales = line.orderLines && line.orderLines.length > 0
       ? line.orderLines.reduce((sum, item) => sum + money(item.vendorNet), 0)
       : money(line.vendorNetSum);
+    const deduction = money(line.adjustmentSum ?? 0);
+    return Math.round(Math.max(0, sales - deduction) * 100) / 100;
   };
   const lineVat = (line: {
     vendorNetSum: Decimalish;
@@ -167,6 +180,7 @@ export function presentPack(pack: {
       vendorNetSum: money(line.vendorNetSum),
       ruleNetSum: ruleNet(line),
       orderLineCount: line.orderLineCount,
+      adjustmentSum: money(line.adjustmentSum ?? 0),
       feeNotes: line.feeNotes,
       status: line.status,
       stripeTransferId: line.stripeTransferId,
